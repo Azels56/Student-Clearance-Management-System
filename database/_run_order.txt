@@ -1,0 +1,30 @@
+99_reset.sql   (optional, destructive - only to start over)
+01_schema.sql
+02_views.sql
+03_routines.sql
+04_seed_data.sql
+05_app_user.sql
+
+Then, and this order matters, the Access front-end:
+    ..\access\Build-AccessFrontend.ps1
+
+Upgrading a database that is already installed
+----------------------------------------------
+09_upgrade.sql   student details, the clearance deadline, office locations
+10_student_accounts.sql   a sign-in per student, PENDING restored as a status
+                         that carries a reason
+
+Both are safe to run twice. After EITHER of them, re-run the two files that
+define the rules and the views, because that is where the new logic lives:
+
+    mysql -u root -p -D clearance_db -e "SOURCE 02_views.sql"
+    mysql -u root -p -D clearance_db -e "SOURCE 03_routines.sql"
+
+03 is what installs the student-account trigger: until it has run, a student
+added through Access gets no sign-in. Then rebuild the front-end, because the
+student's own page (frmMyClearance) is a new form:
+
+    ..\access\Build-AccessFrontend.ps1 -Force
+
+06_demo_data.sql, 07_clear_data.sql and 08_sample_data.sql are optional and
+are not part of the install. See install.ps1.

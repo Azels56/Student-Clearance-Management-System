@@ -1,0 +1,23 @@
+# Microsoft Access lock, backup & generated VBA import files
+*.laccdb
+*.ldb
+*.tmp
+~$*
+*_work.accdb
+access/backup.accdb
+access/*.bas
+
+# MySQL dumps & local backups
+backup-*.sql
+*-backup.sql
+*.dump
+
+# Generated PDFs
+access/*.pdf
+
+# Local IDE / tool config
+.commandcode/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini

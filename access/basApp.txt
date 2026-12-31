@@ -1,0 +1,2859 @@
+Attribute VB_Name = "basApp"
+Option Compare Database
+Option Explicit
+
+' =====================================================================
+' basApp -- everything the front-end does at run time.
+'
+' No form has its own code module. Every event is wired as an expression
+' -- "=fnLogin()" in a button's On Click -- which calls a Public Function
+' in here. Writing code into a form module through automation needs
+' "Trust access to the VBA project object model" switched on; expression
+' events need nothing at all, and all the logic ends up in one place.
+'
+' Two rules this module exists to obey, both learned the hard way:
+'
+'   1. Pages live inside frmMain's subBody control, not as separate
+'      documents. A subform is NOT in the Forms collection, so a page can
+'      never look itself up -- PgForm() resolves it through subBody, and
+'      no page initialises itself from its own OnLoad. fnNav does it
+'      explicitly, after the SourceObject swap.
+'
+'   2. A form bound to a pass-through query cannot be filtered
+'      client-side. Form.Filter on a snapshot silently does nothing. So
+'      every filter here rewrites the QueryDef's SQL and requeries, which
+'      leaves the work with MySQL where it belongs.
+'
+' The ODBC password is in plaintext below and in every linked table's
+' connect string. Local-only build; see database\05_app_user.sql.
+' =====================================================================
+
+Public Const ODBC_DRIVER As String = "MySQL ODBC 26.7 Unicode Driver"
+Public Const DB_SERVER   As String = "localhost"
+Public Const DB_PORT     As String = "3306"
+Public Const DB_NAME     As String = "clearance_db"
+Public Const DB_USER     As String = "clearance_app"
+Public Const DB_PASS     As String = "CHANGE_ME_LOCAL_PASS"
+
+' The student the build script exports a sample certificate for. It lives
+' here and is read out of this file, rather than typed in both places.
+Public Const SAMPLE_STUDENT_NO As String = "15-00366"
+
+' The Android phone that sends the SMS reminders. Put the SMS-gateway
+' app's HTTP endpoint here, with {to} and {msg} where the number and the
+' text go -- the port, and any username or password the app wants, belong
+' in this one line too:
+'
+'   Public Const SMS_GATEWAY_URL As String = _
+'       "http://192.168.42.129:8080/send?phone={to}&message={msg}"
+'
+' Empty means no phone: SMS reminders are still logged and the notice is
+' still printable, and the button says so instead of pretending to send.
+' docs\ACCESS_SETUP.md has the setup walkthrough, including the browser
+' test that finds your URL before you paste it here.
+Public Const SMS_GATEWAY_URL As String = ""
+
+' Set only by the verification harness: gSmsUrlTest aims the sender at a
+' stub on this PC, gSmsForceOff pretends nothing is configured. Neither
+' is ever set in normal use. No initialisers here: a module-level variable
+' cannot carry one in VBA, and both already start empty.
+Public gSmsUrlTest As String
+Public gSmsForceOff As Boolean
+
+' Newest rows only. A log that has run for a term is thousands of rows and
+' none of them past the first screenful get looked at.
+Private Const LOG_LIMIT As Long = 400
+
+' Progress-bar track width on the dashboard cards, and the number of
+' recent-activity rows on it. Both are basBuilder's values: it lays the
+' controls out, this fills them, and the two have to agree.
+Private Const TRACK_W   As Long = 3076
+Private Const DASH_ROWS As Long = 4
+
+' Office cards on the student's own page. basBuilder creates exactly this
+' many, in the same order the dashboard creates its five, so the two files
+' have to carry one value.
+Private Const MY_CARDS  As Long = 5
+
+' ---- palette, the same values basBuilder paints with ----------------
+Private Const GRN_DARK As Long = &H205E1B
+Private Const GRN_MID  As Long = &H327D2E
+Private Const GRN_DEEP As Long = &H185314
+Private Const GRN_PALE As Long = &HC9E6C8
+Private Const GRN_TINT As Long = &HE9F5E8
+Private Const GRN_NAV  As Long = &HE1F2E0
+Private Const CARD_BG  As Long = &HFAFAFA
+Private Const CLR_WHT  As Long = &HFFFFFF
+Private Const BRD_MD   As Long = &HD4D4D4
+Private Const TXT_MD   As Long = &H333333
+Private Const TXT_MUT  As Long = &H777777
+Private Const TXT_FNT  As Long = &H999999
+Private Const AMB_TX   As Long = &H177FF5
+Private Const AMB_BG   As Long = &HC4F3FF
+Private Const BLU_TX   As Long = &HA05020
+Private Const BLU_BG   As Long = &HF0E0D0
+Private Const RED_TX   As Long = &H2828C6
+Private Const RED_BG   As Long = &HD2CDFF
+Private Const RED_DK   As Long = &H1F1FA0
+Private Const HDR_BG   As Long = &HEFEFEF
+
+' ---- session state, set by fnLogin ---------------------------------
+Public gUserId     As Long
+Public gUserName   As String
+Public gUserTitle  As String
+Public gOfficeId     As Long
+Public gOfficeCode   As String
+Public gOfficeName   As String
+Public gRoleCode   As String
+Public gCanManage  As String   ' "Y" / "N"
+Public gTermId     As Long
+Public gTermLabel  As String
+Public gPage       As String   ' which page subBody is showing
+
+' The students row a STUDENT account belongs to, resolved once at sign-in.
+' 0 for every staff account, and every office page uses gOfficeId instead --
+' a student has no office, and gOfficeId is 0 for them, which is why the
+' office pages are never offered to one. See fnLogin and fnNav.
+Public gStudentId  As Long
+
+' The clearance_id the all-offices panel is currently showing. Kept so
+' that walking the grid with the arrow keys does not fire one ODBC round
+' trip per row when the student has not actually changed.
+Private gDetailCid As Long
+
+' The signoff_id of the grid row the user has picked, written into the grid's
+' own SQL as the is_selected column (see GridSql) so each row can answer "am I
+' the picked one?" in a format condition. 0 means nothing is picked, and no
+' signoff_id is 0.
+Public gCurSignoff As Long
+
+' Set by the Confirm panel: True when fnMarkConfirm saved, False when the
+' dialog was cancelled or never opened. fnSetStatus reads it to decide
+' whether to say "saved" -- the refresh after the dialog runs either way.
+Private gMarkSaved As Boolean
+
+' What the grid was last filtered by. The search box is watched by a timer
+' (fnClearancePoll) as well as by its own events, and this is how the timer
+' knows whether anything has changed since the last filter.
+Private gLastSearch As String
+
+' The debounce for that timer: the box's text as of the previous tick, and
+' how many ticks in a row it has been the same. Filtering on the first tick
+' that notices a change would rebind the form while somebody is still typing
+' -- a rebind can move the focus, and a keystroke that lands after that goes
+' nowhere. Two quiet ticks (~800ms) means they have stopped.
+Private gPollText As String
+Private gPollTicks As Long
+
+' Set once fnBoot has taken the ribbon down; see fnBoot for why it only
+' ever runs once. Module-level and therefore up here: a Private declared
+' further down, between two procedures, is a compile error.
+Private mRibbonOff As Boolean
+
+' OPTION=3 is FLAG_FIELD_LENGTH + FLAG_FOUND_ROWS. FOUND_ROWS is the one
+' that matters: without it Access sees "rows affected" instead of "rows
+' matched" when it saves an edit, decides the row vanished, and shows
+' "the record has been changed by another user".
+Public Function ConnStr() As String
+    ConnStr = "ODBC;DRIVER={" & ODBC_DRIVER & "};SERVER=" & DB_SERVER & _
+              ";PORT=" & DB_PORT & ";DATABASE=" & DB_NAME & _
+              ";USER=" & DB_USER & ";PASSWORD=" & DB_PASS & ";OPTION=3;"
+End Function
+
+' Everything the APP runs -- PTOpen, PTExec -- goes over its own connection,
+' and it has to. The clearance page is bound to a native query (that is what
+' makes its boxes typeable; a pass-through would leave it a read-only snapshot
+' where Access refuses every keystroke) and while such a page is open Access
+' keeps a cursor transaction alive on ITS connection. A pass-through statement
+' issued on that same connection joins that transaction, and Access can roll it
+' back when it requeries the form -- which is precisely how a saved student
+' remark went missing. A connect string with one extra ODBC option makes the
+' driver hand out a separate connection, so these statements commit on their
+' own and are visible to every reader immediately.
+Public Function AppConnStr() As String
+    AppConnStr = ConnStr() & "APP=ClearanceAppWork;"
+End Function
+
+
+' =====================================================================
+' SQL and recordset helpers
+' =====================================================================
+
+' Escape a value for a MySQL literal. Backslash matters as much as the
+' quote: MySQL treats \ as an escape character, so a lone trailing one
+' would swallow the closing quote.
+Public Function SqlLit(ByVal s As Variant) As String
+    Dim t As String
+    If IsNull(s) Then
+        SqlLit = "NULL"
+        Exit Function
+    End If
+    t = CStr(s)
+    t = Replace(t, "\", "\\")
+    t = Replace(t, "'", "''")
+    SqlLit = "'" & t & "'"
+End Function
+
+' Open a read-only recordset over a one-shot pass-through query.
+Public Function PTOpen(ByVal sql As String) As DAO.Recordset
+    Dim db As DAO.Database, qd As DAO.QueryDef
+    Set db = CurrentDb
+    On Error Resume Next
+    db.QueryDefs.Delete "~tempSnapshot"
+    On Error GoTo 0
+    Set qd = db.CreateQueryDef("~tempSnapshot")
+    qd.Connect = AppConnStr()
+    qd.ReturnsRecords = True
+    qd.sql = sql
+    ' No dbSQLPassThrough here. That option belongs to Database.OpenRecordset
+    ' when you hand it raw SQL; on a QueryDef that already has a Connect it is
+    ' rejected outright as run-time error 3001, "Invalid argument".
+    Set PTOpen = qd.OpenRecordset(dbOpenSnapshot)
+End Function
+
+' Fire a statement at MySQL that returns nothing -- CALL, INSERT, UPDATE.
+Public Sub PTExec(ByVal sql As String)
+    Dim db As DAO.Database, qd As DAO.QueryDef
+    Set db = CurrentDb
+    On Error Resume Next
+    db.QueryDefs.Delete "~runStatement"
+    On Error GoTo 0
+    Set qd = db.CreateQueryDef("~runStatement")
+    qd.Connect = AppConnStr()
+    qd.ReturnsRecords = False
+    qd.sql = sql
+    qd.Execute dbFailOnError
+    db.QueryDefs.Delete "~runStatement"
+End Sub
+
+' Point a saved pass-through at new SQL and show the result on a form.
+'
+' Rewriting the SQL of a query a form is already bound to normally works,
+' but Access can hold the QueryDef long enough to refuse it. When that
+' happens the form is unbound for the length of the swap and rebound
+' afterwards, which always works and costs one redraw.
+'
+' The redraw is the problem: a form with no record source has no field for any
+' bound control to read, and Access paints every one of them as "#Name?". So the
+' form is swapped onto the SAME STATEMENT WITH NO ROWS rather than onto nothing --
+' every column still resolves, so there is nothing to paint as an error. No Echo
+' and no Repaint: see ResetGridSql for why neither may be used from this path.
+Private Sub Rebind(ByVal f As Form, ByVal qname As String, ByVal sql As String)
+    On Error Resume Next
+    CurrentDb.QueryDefs(qname).sql = sql
+    If Err.Number <> 0 Then
+        Err.Clear
+        f.RecordSource = "SELECT * FROM " & qname & " WHERE 1 = 0"
+        CurrentDb.QueryDefs(qname).sql = sql
+        f.RecordSource = qname
+    Else
+        f.Requery
+    End If
+    Err.Clear
+End Sub
+
+' A snapshot only knows how many rows it has once it has been walked to
+' the end, so RecordCount on its own reports 1. RecordsetClone has its own
+' cursor, so moving it does not move the form.
+Private Function RowCount(ByVal f As Form) As Long
+    Dim rs As DAO.Recordset
+    On Error Resume Next
+    Set rs = f.RecordsetClone
+    If rs.BOF And rs.EOF Then
+        RowCount = 0
+    Else
+        rs.MoveLast
+        RowCount = rs.RecordCount
+    End If
+    Err.Clear
+End Function
+
+' Put the form back on a named student after a requery.
+Private Sub GotoStudent(ByVal f As Form, ByVal sno As String)
+    Dim rs As DAO.Recordset
+    If Len(sno) = 0 Then Exit Sub
+    On Error Resume Next
+    Set rs = f.RecordsetClone
+    rs.FindFirst "student_no = '" & Replace(sno, "'", "''") & "'"
+    If Not rs.NoMatch Then f.Bookmark = rs.Bookmark
+    Err.Clear
+End Sub
+
+
+' =====================================================================
+' The SQL behind each screen, in one place.
+'
+' Every one of these is the whole statement, not a fragment, so a column
+' can never go missing from one path and not the other -- which is exactly
+' what happened when login rewrote the clearance grid and dropped the
+' column its OVERALL badge reads.
+' =====================================================================
+
+' The clearance grid's SQL -- native, over the linked tables, with the term,
+' office and search already filled in.
+'
+' Native, because Access opens a pass-through as a read-only SNAPSHOT and on
+' such a form it refuses every keystroke: no box on the page could be typed
+' into, which is what "I cannot put text in the fields" was. Bound to a native
+' query the form gets a DYNASET, and its unbound boxes take typing.
+'
+' Built as text rather than as a parameter query, on purpose. A form bound to
+' a parameter query asks for the values the moment it opens, and that prompt
+' is modal -- over automation it comes back as error 2001 and the page never
+' opens. Rewriting the statement and rebinding the form (see GridFilter) has
+' no such trap: there is never anything to ask for.
+'
+' The join is the one vw_clearance_by_office makes, written out because a view
+' cannot be linked -- it has no primary key to offer Access. Every table comes
+' from the same ODBC source, so MySQL is handed the whole statement and the
+' filtering stays the server's work; the couple of Access-side functions (Nz,
+' IIf) run here on the rows that survive it.
+'
+' Jet wants parentheses around every join but the first, and its wildcard is *,
+' not % -- Access rewrites that to MySQL's on the way down.
+'
+' Three statements, not one: VBA allows about 24 line-continuations per
+' statement, and this SQL is long enough to blow past that. The symptom is a
+' bare "Reserved Error" from the module importer and nothing at all from the
+' build, because the module never compiles.
+Public Function GridSql() As String
+    Dim cols As String, src As String
+    ' is_selected is the current-row marker the grid's tint compares each row
+    ' against: 'Y' on the one row the user has picked, 'N' on the rest. It is a
+    ' COLUMN OF THE STATEMENT rather than a control on the form, and that is the
+    ' whole point. The comparison used to be against a hidden txtCurRow control,
+    ' and Access dropped that control out of the saved form -- so the format
+    ' condition that referenced it was stored with an empty expression and no
+    ' row ever highlighted, silently. A column of the query cannot go missing.
+    '
+    ' gCurSignoff is 0 until a row is picked, and no signoff_id is 0, so a fresh
+    ' page marks nothing. fnClearancePickRow rebuilds this statement with the
+    ' picked id in it and requeries.
+    cols = "SELECT cd.signoff_id, " & _
+        "IIf(cd.signoff_id = " & gCurSignoff & ", 'Y', 'N') AS is_selected, " & _
+        "cl.clearance_id, s.student_id, s.student_no, " & _
+        "s.last_name & ', ' & s.first_name & IIf(Nz(s.middle_name, '') = '', '', ' ' & s.middle_name) AS full_name, " & _
+        "CStr(s.year_level) & IIf(s.year_level = 1, 'st', IIf(s.year_level = 2, 'nd', " & _
+        "IIf(s.year_level = 3, 'rd', 'th'))) AS year_label, " & _
+        "cl.due_at, DateDiff(""d"", cl.due_at, Date()) AS days_left, " & _
+        "IIf(cl.due_at Is Not Null And cl.due_at < Now(), True, False) AS is_overdue, " & _
+        "co.code AS course_code, d.name AS office_name, " & _
+        "ds.code AS office_status_code, ds.name AS office_status_name, " & _
+        "ds.badge_class AS office_badge, " & _
+        "os.code AS overall_status_code, os.name AS overall_status_name, " & _
+        "os.badge_class AS overall_badge, " & _
+        "u.full_name AS signatory_name, cd.signed_at, " & _
+        "cd.remarks AS office_remarks, cl.remarks AS student_remarks, " & _
+        "s.mobile_no, s.email "
+
+    src = "FROM (((((((clearance_signoffs cd " & _
+        "INNER JOIN clearances cl ON cl.clearance_id = cd.clearance_id) " & _
+        "INNER JOIN students s ON s.student_id = cl.student_id) " & _
+        "INNER JOIN courses co ON co.course_id = s.course_id) " & _
+        "INNER JOIN terms t ON t.term_id = cl.term_id) " & _
+        "INNER JOIN offices d ON d.office_id = cd.office_id) " & _
+        "INNER JOIN clearance_statuses ds ON ds.status_id = cd.status_id) " & _
+        "INNER JOIN clearance_statuses os ON os.status_id = cl.overall_status_id) " & _
+        "LEFT JOIN users u ON u.user_id = cd.signed_by_user_id " & _
+        "WHERE t.term_id = " & gTermId & " AND d.office_id = " & gOfficeId
+
+    ' No search in here. The statement is fixed for the whole session -- office
+    ' and term -- and the search is the form's own Filter (see GridFilter).
+    ' Every attempt to put the search in the statement ended badly: rebuilding
+    ' the record source per keystroke reloads the form and wipes the box, which
+    ' is why typing a whole name kept only one letter.
+    GridSql = cols & src & " ORDER BY s.student_no"
+End Function
+
+' Put the search on the grid.
+'
+' The form's own Filter, which Access applies to the rows already loaded. That
+' matters more than it sounds: it touches neither the record source nor the
+' query, so nothing reloads, the caret stays in the box and the whole typed
+' word survives. It also costs no database round trip per keystroke.
+'
+' The filter may only name fields the query actually returns, which is why it
+' is student_no and full_name -- full_name is the composed "Last, First
+' Middle" the grid shows, so a fragment of a name matches here, and a student
+' number matches on the number itself.
+Private Sub GridFilter(ByVal f As Form, ByVal search As String)
+    Dim cond As String, st As String
+    On Error Resume Next
+    search = Trim$(search)
+    ' The status shape (All / Completed / Not completed / Overdue) rides on the
+    ' form's Tag, set by the four buttons above the grid. It joins the search term
+    ' instead of replacing it, so "overdue" and a name can be asked together.
+    st = ""
+    st = Nz(f.Tag, "")
+    Select Case st
+        Case "Completed":     cond = "overall_status_code = 'CLEARED'"
+        Case "Not completed": cond = "overall_status_code <> 'CLEARED'"
+        Case "Overdue":       cond = "is_overdue = True"
+        Case Else:            cond = ""
+    End Select
+    If Len(search) > 0 Then
+        cond = "(student_no Like " & SqlLit("*" & search & "*") & _
+               " Or full_name Like " & SqlLit("*" & search & "*") & ")" & _
+               IIf(Len(cond) > 0, " And (" & cond & ")", "")
+    End If
+    If Len(cond) = 0 Then
+        f.FilterOn = False
+    Else
+        f.Filter = cond
+        f.FilterOn = True
+    End If
+    Err.Clear
+End Sub
+
+' Called by the four shape buttons (All / Completed / Not done / Overdue) above
+' the grid. The choice is kept on the form's Tag -- no control to create, nothing
+' to store -- and GridFilter applies it together with whatever is in the search
+' box, so "overdue" and a name can be asked at the same time.
+Public Function fnFilterSet(ByVal what As String)
+    Dim f As Form
+    On Error Resume Next
+    f.Tag = ""
+    ' Two ways to reach the page, so a failure to find it cannot turn this into a
+    ' silent no-op -- which is what it was: GridFilter ran with an empty shape and
+    ' the grid never moved. The loaded page first; failing that, whichever form is
+    ' active, because clicking one of these buttons makes its own page active.
+    Set f = PgForm("frmClearance")
+    If f Is Nothing Then Set f = Screen.ActiveForm
+    If f Is Nothing Then Exit Function
+    f.Tag = what
+    GridFilter f, Nz(f!txtSearch.Value, "")
+    Err.Clear
+End Function
+
+' The four shapes as NO-ARGUMENT entry points. The buttons call these, and so can
+' any check: passing a string through Application.Run was the one thing that could
+' not be made to work in testing, and nothing should depend on it.
+Public Function fnFilterAll():       fnFilterSet "All":           End Function
+Public Function fnFilterCompleted(): fnFilterSet "Completed":     End Function
+Public Function fnFilterOpen():      fnFilterSet "Not completed": End Function
+Public Function fnFilterOverdue():   fnFilterSet "Overdue":       End Function
+' Nothing uses them at the moment -- both filters are form filters, which need
+' no storage at all -- but this stays as the place to put any that come back.
+Public Sub MakeTempVars()
+    On Error Resume Next
+    Err.Clear
+End Sub
+
+Private Function DetailsSql(ByVal cid As Long) As String
+    DetailsSql = "SELECT clearance_id, row_no, office_name, status_code, " & _
+                 "status_name, badge_class, signatory_name, signed_at, remarks " & _
+                 "FROM vw_office_signoffs WHERE clearance_id = " & cid & _
+                 " ORDER BY row_no"
+End Function
+
+' A stored description repeats what the other columns already say -- the
+' office, the status word, the student's name -- so displaying it whole spent
+' the widest column restating four narrower ones and clipped the only part
+' that was new: the reason an office withheld its signature. This returns that
+' reason alone, and an empty string when the row has none, which is why the
+' column is headed REMARKS rather than DESCRIPTION.
+'
+' The tail is compared against action_code rather than pattern-matched, so an
+' office setting a status the badge does NOT name -- PENDING logged as UPDATED,
+' say -- still shows the word. Display only: activity_logs.description keeps
+' the full text, and both the initial query and the filtered one call this so
+' the two cannot drift apart.
+Public Function LogDetailExpr() As String
+    LogDetailExpr = "IIf(InStr(l.description, ' - ') > 0, Mid(l.description, InStr(l.description, ' - ') + 3), " & _
+        "IIf(InStr(l.description, ': ') > 0 And Mid(l.description, InStr(l.description, ': ') + 2) = a.code, '', " & _
+        "IIf(l.description Like 'Student added:*', '', " & _
+        "IIf(a.code = 'LOGIN', '', l.description))))"
+End Function
+
+' The log page's SQL -- native over the linked tables, for the same reason the
+' clearance grid is: a pass-through gives the form a read-only snapshot, and
+' then the ACTION filter combo cannot be used at all. TOP replaces LIMIT, and
+' the expressions are Access's own.
+' Public for the same reason as GridSql: the builder creates the query with it.
+Public Function LogsSql(ByVal actionCode As String) As String
+    Dim w As String
+    If Len(actionCode) > 0 Then w = " WHERE a.code = " & SqlLit(actionCode)
+    LogsSql = "SELECT TOP " & LOG_LIMIT & " l.log_id, l.logged_at, " & _
+              "a.code AS action_code, a.name AS action_name, a.badge_class, " & _
+              "u.full_name AS user_name, s.student_no, " & _
+              "s.last_name & ', ' & s.first_name AS student_name, " & _
+              "d.name AS office_name, " & LogDetailExpr() & " AS description " & _
+              "FROM (((activity_logs l " & _
+              "INNER JOIN log_actions a ON a.action_id = l.action_id) " & _
+              "LEFT JOIN users u ON u.user_id = l.user_id) " & _
+              "LEFT JOIN students s ON s.student_id = l.student_id) " & _
+              "LEFT JOIN offices d ON d.office_id = l.office_id" & w & _
+              " ORDER BY l.logged_at DESC"
+End Function
+
+' The dashboard's office cards start from offices and LEFT JOIN the
+' progress view, so all five offices appear even when the term has no
+' students at all. The view itself is built from clearance_signoffs and
+' returns nothing in that case.
+Private Function ProgressSql() As String
+    ProgressSql = "SELECT d.office_id, d.code AS office_code, " & _
+        "d.name AS office_name, COALESCE(p.total_students, 0) AS total_students, " & _
+        "COALESCE(p.cleared_count, 0) AS cleared_count, " & _
+        "COALESCE(p.pending_count, 0) AS pending_count, " & _
+        "COALESCE(p.not_cleared_count, 0) AS not_cleared_count, " & _
+        "COALESCE(ROUND(100 * p.cleared_count / NULLIF(p.total_students, 0)), 0) AS pct " & _
+        "FROM offices d " & _
+        "LEFT JOIN vw_office_progress p ON p.office_id = d.office_id " & _
+        "AND p.term_id = " & gTermId & " " & _
+        "WHERE d.is_active = 'Y' ORDER BY d.sort_order"
+End Function
+
+
+' =====================================================================
+' Login. MySQL does the hashing -- Access has no SHA-256 of its own, and
+' that is the whole reason users.password_hash is a plain SHA2 column.
+' Unsalted SHA-256 is fine for a local school project and nothing more.
+' =====================================================================
+' Focus starts in the username box, and a message left over from a
+' previous attempt is cleared, so the window never opens onto a stale
+' error. The focus half is not only about the caret: a themed Access
+' command button that holds the focus repaints itself in the theme's
+' colours -- light blue, caption washed out -- so a form that opened with
+' the default button focused read as a broken button. Sign in is out of
+' the tab order in the builder for the same reason; Enter still submits.
+Public Function fnLoginLoad()
+    On Error Resume Next
+    Forms!frmLogin!lblMsg.Caption = ""
+    Forms!frmLogin!txtUsername.SetFocus
+    Err.Clear
+End Function
+
+Public Function fnLogin()
+    Dim u As String, p As String, uname As String
+    Dim rs As DAO.Recordset, srs As DAO.Recordset
+
+    u = Trim$(Nz(Forms!frmLogin!txtUsername.Value, ""))
+    p = Nz(Forms!frmLogin!txtPassword.Value, "")
+    If Len(u) = 0 Or Len(p) = 0 Then
+        Forms!frmLogin!lblMsg.Caption = "Enter a username and a password."
+        ' Back to the box that needs the typing. Leaving the focus on the
+        ' button is what painted it blue with a washed-out caption.
+        If Len(u) = 0 Then
+            Forms!frmLogin!txtUsername.SetFocus
+        Else
+            Forms!frmLogin!txtPassword.SetFocus
+        End If
+        Exit Function
+    End If
+
+    On Error GoTo fail
+    Forms!frmLogin!lblMsg.Caption = "Checking..."
+    ' Two hash comparisons, and the second one exists for students alone.
+    '
+    ' A student's password is their last name, and nobody types their own
+    ' name in the case a registrar filed it in -- so the account is created
+    ' with SHA2 of the LOWER-CASED, trimmed last name (see
+    ' trg_students_after_insert) and matched through the same expression
+    ' here. That comparison can only ever match a hash the trigger wrote:
+    ' every staff account was seeded from SHA2 of its exact password, so
+    ' staff logins keep precisely the case-sensitivity they had.
+    '
+    ' LEFT JOIN offices, not JOIN. A student's account has office_id NULL on
+    ' purpose -- they sign for nothing -- and an inner join would lock every
+    ' student out of the system with "Wrong username or password."
+    Set rs = PTOpen( _
+        "SELECT u.user_id, u.username, u.full_name, u.position_title, " & _
+        "COALESCE(d.office_id, 0) AS office_id, " & _
+        "COALESCE(d.code, '') AS office_code, COALESCE(d.name, '') AS office_name, " & _
+        "r.code AS role_code, r.can_manage_students " & _
+        "FROM users u " & _
+        "LEFT JOIN offices d ON d.office_id = u.office_id " & _
+        "JOIN roles r       ON r.role_id       = u.role_id " & _
+        "WHERE u.is_active = 'Y' AND u.username = " & SqlLit(u) & _
+        " AND (u.password_hash = SHA2(" & SqlLit(p) & ", 256) " & _
+        "      OR u.password_hash = SHA2(LOWER(TRIM(" & SqlLit(p) & ")), 256))")
+
+    If rs.EOF Then
+        rs.Close
+        Forms!frmLogin!lblMsg.Caption = "Wrong username or password."
+        Forms!frmLogin!txtPassword.Value = Null
+        Forms!frmLogin!txtPassword.SetFocus
+        Exit Function
+    End If
+
+    ' Start from a clean session rather than over the top of whatever the
+    ' last one left behind -- signing out and back in as someone else is a
+    ' single click away on this screen.
+    ClearSession
+    gUserId    = rs!user_id
+    uname      = Nz(rs!username, u)
+    gUserName  = Nz(rs!full_name, "")
+    gUserTitle = Nz(rs!position_title, "")
+    gOfficeId    = Nz(rs!office_id, 0)
+    gOfficeCode  = Nz(rs!office_code, "")
+    gOfficeName  = Nz(rs!office_name, "")
+    gRoleCode  = Nz(rs!role_code, "")
+    gCanManage = Nz(rs!can_manage_students, "N")
+    rs.Close
+
+    ' A student's account has to point at a student, or it can show nothing
+    ' at all. The account can outlive its student -- students are deleted with
+    ' SQL, and there is no foreign key from users to students -- and an
+    ' account signed in to a page it cannot fill is worse than a refusal.
+    If gRoleCode = "STUDENT" Then
+        Set srs = PTOpen("SELECT s.student_id FROM students s " & _
+                         "WHERE s.student_no = " & SqlLit(uname) & _
+                         " AND s.is_active = 'Y'")
+        If srs.EOF Then
+            srs.Close
+            ClearSession
+            Forms!frmLogin!lblMsg.Caption = "That student record is no longer on file. " & _
+                                            "Please ask the Registrar's Office."
+            Forms!frmLogin!txtPassword.Value = Null
+            Forms!frmLogin!txtPassword.SetFocus
+            Exit Function
+        End If
+        gStudentId = srs!student_id
+        srs.Close
+    End If
+
+    LoadCurrentTerm
+    ApplyScope
+    PTExec "CALL sp_log_action(" & gUserId & ", 'LOGIN', NULL, NULL, 'Signed in.')"
+
+    Forms!frmLogin!lblMsg.Caption = ""
+    DoCmd.OpenForm "frmMain"
+    DoCmd.Close acForm, "frmLogin"
+    Exit Function
+fail:
+    Forms!frmLogin!lblMsg.Caption = "Cannot reach MySQL: " & Err.Description
+End Function
+
+
+Public Sub LoadCurrentTerm()
+    Dim rs As DAO.Recordset
+    Set rs = PTOpen("SELECT t.term_id, CONCAT(t.school_year, ' / ', s.name) AS lbl " & _
+                    "FROM terms t JOIN semesters s ON s.semester_id = t.semester_id " & _
+                    "WHERE t.is_current = 'Y' LIMIT 1")
+    If Not rs.EOF Then
+        gTermId = rs!term_id
+        gTermLabel = rs!lbl
+    Else
+        gTermId = 0
+        gTermLabel = "(no current term)"
+    End If
+    rs.Close
+End Sub
+
+
+' Narrow the saved pass-throughs to this signatory's office and the
+' current term, so MySQL does the filtering instead of Access dragging
+' every row across ODBC and throwing most of them away. Called once at
+' sign-in; call it again if the current term changes.
+Public Sub ApplyScope()
+    gLastSearch = ""
+    ' Nothing is picked in a fresh session, so the grid's is_selected column --
+    ' written into the statement below -- comes out 'N' on every row.
+    gCurSignoff = 0
+    ' ClearanceGrid and ActivityLogs are native queries now (see GridSql): the
+    ' page has to be a dynaset, or Access refuses every keystroke on it. Their
+    ' term and office filters are written in here, at sign-in, and the search
+    ' filter travels as a form Filter -- so neither page is ever left waiting for
+    ' a value Access would have to prompt for.
+    '
+    ' Writing a statement is not the same as a page using it: a form that is
+    ' already open and bound goes on serving the statement it was bound to, which
+    ' is the whole reason ResetGridSql exists. That is NOT corrected here. Signing
+    ' in tears the shell down and builds it again, so the page is bound after this
+    ' runs and picks the cleared statement up -- and rebinding a form from inside
+    ' sign-in, while the login form is closing, is the one thing that made Access
+    ' throw 0x800A9C68 and take a whole harness down with it.
+    MakeTempVars
+    CurrentDb.QueryDefs("ClearanceGrid").sql = GridSql()
+    CurrentDb.QueryDefs("ActivityLogs").sql = LogsSql("")
+    CurrentDb.QueryDefs("OfficeProgress").sql = ProgressSql()
+    CurrentDb.QueryDefs("DashboardCounts").sql = _
+        "SELECT total_students, cleared_count, pending_count, not_cleared_count, " & _
+        "school_year, semester_name FROM vw_dashboard_counts WHERE term_id = " & gTermId
+    gDetailCid = -1
+End Sub
+
+
+' =====================================================================
+' Page plumbing.
+'
+' Pages are subforms of frmMain, and a subform is not in the Forms
+' collection: Forms!frmClearance raises 2450 while it is perfectly
+' visible on screen. Everything therefore goes through PgForm, which
+' looks in both places -- the subform for normal use, the Forms
+' collection for the verification harness that opens a page on its own.
+' =====================================================================
+Private Function PgForm(ByVal nm As String) As Form
+    Dim f As Form
+    On Error Resume Next
+    Set f = Forms(nm)                       ' opened as a document
+    Err.Clear
+    If f Is Nothing Then
+        Set f = Forms("frmMain")!subBody.Form
+        Err.Clear
+        ' Form.Name on a subform is the saved form's name, not the
+        ' control's, so this is a reliable check and -- unlike reading
+        ' SourceObject -- it is already true during the swap.
+        If Not f Is Nothing Then
+            If f.Name <> nm Then Set f = Nothing
+        End If
+    End If
+    Err.Clear
+    Set PgForm = f
+End Function
+
+Private Function RoleLabel() As String
+    Select Case gRoleCode
+        Case "ADMIN":     RoleLabel = "Administrator"
+        Case "DEAN":      RoleLabel = "Dean's Office"
+        Case "SIGNATORY": RoleLabel = "Office signatory"
+        Case "STUDENT":   RoleLabel = "Student"
+        Case Else:        RoleLabel = gRoleCode
+    End Select
+End Function
+
+' "Registrar's Office" is too wide for a column heading; "REGISTRAR" is not.
+Private Function OfficeShort(ByVal s As String) As String
+    Dim t As String
+    t = Trim$(s)
+    If InStr(1, t, "'s Office", vbTextCompare) > 0 Then
+        t = Left$(t, InStr(1, t, "'s Office", vbTextCompare) - 1)
+    ElseIf InStr(1, t, " Office", vbTextCompare) > 0 Then
+        t = Left$(t, InStr(1, t, " Office", vbTextCompare) - 1)
+    End If
+    OfficeShort = t
+End Function
+
+
+' =====================================================================
+' fnBoot -- drops the ribbon, once per Access session.
+'
+' The ribbon goes through ShowToolbar rather than the CustomRibbonID
+' database property: USysRibbons and CustomRibbonID are stored correctly
+' (verified by reading them back) but are not honoured on this build,
+' whereas ShowToolbar removes it outright. That is worth ~150px of window
+' height, which is what frmMain needs to fit a 1440x900 screen without its
+' bottom edge being clipped.
+'
+' Two things about how it is wired matter. It runs from frmLogin's OnTimer,
+' not its OnLoad, and it is not called from fnMainLoad at all: hiding the
+' ribbon resizes the client area and forces every open document to relay
+' itself out, and doing that from inside a form's Load event took Access
+' down with an RPC failure when the application was being driven over COM.
+' From a timer the call happens after Load has returned. The guard keeps it
+' to a single call, since signing out and back in reopens frmLogin.
+'
+' Nothing here is permanent: the ribbon is back next time Access opens, and
+' holding SHIFT while opening the file skips startup altogether.
+' =====================================================================
+' Called once from BuildAll purely so that basApp is compiled during the
+' build. If anything in this module does not compile, the build says so
+' instead of the front-end failing hours later on a form event.
+Public Function AppBuildStamp() As String
+    AppBuildStamp = "basApp"
+End Function
+
+
+Public Function fnBoot()
+    On Error Resume Next
+    If CurrentProject.AllForms("frmLogin").IsLoaded Then
+        Forms("frmLogin").TimerInterval = 0
+    End If
+    If Not mRibbonOff Then
+        mRibbonOff = True
+        DoCmd.ShowToolbar "Ribbon", acToolbarNo
+    End If
+    Err.Clear
+End Function
+
+
+Public Function fnMainLoad()
+    Dim f As Form
+    Dim isStudent As Boolean
+    Dim roleLine As String
+    On Error GoTo fail
+    Set f = Forms("frmMain")
+    isStudent = (gRoleCode = "STUDENT")
+
+    f!lblUser.Caption = gUserName
+    ' Assembled rather than concatenated. A student's account has no office,
+    ' so the old "office & " | " & title" line opened the window with a
+    ' leading separator and nothing in front of it.
+    roleLine = gOfficeName
+    If Len(gUserTitle) > 0 Then
+        roleLine = roleLine & IIf(Len(roleLine) > 0, "   |   ", "") & gUserTitle
+    End If
+    f!lblOffice.Caption = roleLine
+    f!lblTerm.Caption = gTermLabel
+    f!lblWho.Caption = gUserName
+    f!lblRole.Caption = RoleLabel() & _
+                        IIf(Len(gOfficeCode) > 0, "   |   " & gOfficeCode, "")
+
+    ' The mockup's switchOffice() hid Add Student for non-Dean offices.
+    ' Here the same rule comes from the role, not from a dropdown.
+    f!cmdStudent.Visible = (gCanManage = "Y") And Not isStudent
+    ' A student's rail is one item. They sign nothing, and the dashboard is the
+    ' office's view of the whole term -- counts and queues for people who have
+    ' to act on them, which a student does not.
+    f!cmdMine.Visible = isStudent
+    f!cmdDashboard.Visible = Not isStudent
+    f!cmdClearance.Visible = Not isStudent
+    f!cmdCard.Visible = Not isStudent
+    f!cmdLogs.Visible = Not isStudent
+    f!cmdReports.Visible = Not isStudent
+    ' My clearance then moves up into the slot the Dashboard vacated. Left where
+    ' it was built it would sit one row down from the top of an otherwise empty
+    ' rail, with the menu label standing over a blank space -- which reads as a
+    ' page that failed to load rather than as a one-page account.
+    If isStudent Then f!cmdMine.Top = f!cmdDashboard.Top
+    ' Close the rail up over a hidden item instead of leaving a 540-twip hole,
+    ' and keep the SAME order for every account. The buttons are built
+    ' Dashboard, Clearance, Students, Student card, Activity Logs; with Students
+    ' hidden, the other two each move up one slot.
+    '
+    ' This used to move Activity Logs alone, and to cmdStudent.Top + 540. That
+    ' put it exactly on top of Student card for the administrator -- both at
+    ' 2980, one of the two invisible behind the other, which is why the card
+    ' page had no button on that rail -- and for everyone else it landed ABOVE
+    ' Student card, so the rail read in a different order depending on who had
+    ' signed in.
+    If gCanManage = "Y" Then
+        f!cmdCard.Top = f!cmdStudent.Top + 540
+        f!cmdLogs.Top = f!cmdStudent.Top + 1080
+        f!cmdReports.Top = f!cmdStudent.Top + 1620
+    Else
+        f!cmdCard.Top = f!cmdStudent.Top
+        f!cmdLogs.Top = f!cmdStudent.Top + 540
+        f!cmdReports.Top = f!cmdStudent.Top + 1080
+    End If
+    ' Land on the page the account is for. A student opening the office
+    ' dashboard first would be reading about everybody but themselves.
+    If isStudent Then
+        fnNav "my"
+    Else
+        fnNav "dashboard"
+    End If
+    Exit Function
+fail:
+    ' Same reason as the navigation handler below it: a modal box while the main
+    ' window is being set up blocks the sign-in rather than reporting it, and
+    ' nothing can click it. The message goes to the status bar instead -- through
+    ' SysCmd, because Access has no Application.StatusBar (that is Excel's, and
+    ' naming it here was a compile error that stopped the whole project running).
+    Application.SysCmd acSysCmdSetStatus, "Could not set up the main window: " & Err.Description
+End Function
+
+
+' Swap the page inside subBody, then initialise it. The initialiser is
+' handed the Form object outright: it cannot fetch itself, and Forms!frmMain
+' is not reliably reachable from a subform's own Load event either.
+Public Function fnNav(ByVal what As String)
+    Dim mn As Form, pg As Form, src As String
+    On Error GoTo fail
+    Set mn = Forms("frmMain")
+    what = LCase$(Trim$(what))
+
+    ' A student's account opens one page and no other: their own clearance.
+    ' The rail hides the rest, and this is the guard behind it -- reaching one
+    ' anyway gets an answer instead of somebody else's records. Checked before
+    ' the branches below, so it cannot be stepped around by naming a page that
+    ' skips them.
+    If gRoleCode = "STUDENT" And what <> "my" Then
+        MsgBox "Your account shows your own clearance. Ask the office you " & _
+               "are clearing with for anything else.", vbInformation, "Not available"
+        Exit Function
+    End If
+
+    If what = "card" Then
+        ' The card fills itself from its pass-through -- there is nothing to
+        ' initialise -- so it only has to be swapped in. Placed here so the page
+        ' works for every account: it is a summary of who is graduating, and the
+        ' Registrar is the office that needs it most.
+        '
+        ' Painting the rail is the fix for a small thing nobody reported: this
+        ' branch returns before the Select Case at the bottom, which is where
+        ' NavPaint is called -- so the card page was the one page whose rail
+        ' button never lit up. Every other page lights its own.
+        mn!subBody.SourceObject = "frmStudentCard"
+        gPage = "card"
+        NavPaint "card"
+        Exit Function
+    End If
+
+    If what = "student" And gCanManage <> "Y" Then
+        MsgBox "Your role cannot add students. Ask the Dean's Office or an " & _
+               "administrator to add them.", vbInformation, "Not allowed"
+        Exit Function
+    End If
+
+    Select Case what
+        Case "dashboard": src = "frmDashboard"
+        Case "clearance": src = "frmClearance"
+        Case "student":   src = "frmStudent"
+        Case "logs":      src = "frmLogs"
+        Case "my":        src = "frmMyClearance"
+        Case "reports":   src = "frmReports"
+        Case Else:        Exit Function
+    End Select
+
+    DoCmd.Hourglass True
+    If mn!subBody.SourceObject <> src Then mn!subBody.SourceObject = src
+    gPage = what
+    NavPaint what
+
+    Set pg = mn!subBody.Form
+    Select Case what
+        Case "dashboard"
+            DashFill pg
+            ' The dashboard is taller than its window now that the banner is on it,
+            ' so it scrolls -- and a scrolling form keeps whatever position it was
+            ' left at. Landing on the page should show the heading and the picture,
+            ' not wherever the last visit ended up. Putting the focus on the title
+            ' is what scrolls it back to the top; a label can hold the focus even
+            ' though it cannot be typed into.
+            On Error Resume Next
+            pg!cmdDashTop.SetFocus
+            Err.Clear
+            On Error GoTo fail
+        Case "clearance": ClearanceInit pg
+        Case "student":   StudentInit pg
+        Case "logs":      LogsInit pg
+        Case "my":        MyClearanceLoad pg
+    End Select
+    DoCmd.Hourglass False
+    Exit Function
+fail:
+    DoCmd.Hourglass False
+    ' A message box here blocks the whole session -- and because navigation runs
+    ' while frmMain is being set up, it blocked the sign-in itself: the box sat
+    ' waiting for a click that automation can never make. The failure goes to the
+    ' status bar instead, so the app stays usable and the page can be looked at.
+    Application.SysCmd acSysCmdSetStatus, "Could not open that page: " & Err.Description
+End Function
+
+Private Sub NavPaint(ByVal what As String)
+    Dim mn As Form
+    On Error Resume Next
+    Set mn = Forms("frmMain")
+    PaintNav mn!cmdDashboard, (what = "dashboard")
+    PaintNav mn!cmdClearance, (what = "clearance")
+    PaintNav mn!cmdStudent, (what = "student")
+    PaintNav mn!cmdCard, (what = "card")
+    PaintNav mn!cmdLogs, (what = "logs")
+    PaintNav mn!cmdReports, (what = "reports")
+    PaintNav mn!cmdMine, (what = "my")
+    Err.Clear
+End Sub
+
+Private Sub PaintNav(ByVal c As Control, ByVal active As Boolean)
+    On Error Resume Next
+    If active Then
+        c.BackColor = GRN_NAV
+        c.ForeColor = GRN_DARK
+        c.BorderColor = GRN_PALE
+        c.FontWeight = 700
+    Else
+        c.BackColor = CARD_BG
+        c.ForeColor = TXT_MD
+        c.BorderColor = CARD_BG
+        c.FontWeight = 400
+    End If
+    Err.Clear
+End Sub
+
+
+Public Function fnLogout()
+    If MsgBox("Sign out of the Student Clearance System?", _
+              vbQuestion + vbYesNo + vbDefaultButton1, "Sign out") <> vbYes Then Exit Function
+    SignOut
+End Function
+
+' Wipe the session variables. Split out of SignOut because the sign-in
+' refuses a student whose record has gone, and that path has to leave
+' nothing behind either -- half a session is worse than none, and the next
+' sign-in reads these before it writes them.
+Private Sub ClearSession()
+    gUserId = 0: gUserName = "": gUserTitle = ""
+    gOfficeId = 0: gOfficeCode = "": gOfficeName = ""
+    gRoleCode = "": gCanManage = "N": gPage = ""
+    gStudentId = 0
+    gDetailCid = -1
+    gCurSignoff = 0
+End Sub
+
+' The sign-out itself, with no prompt in front of it. fnLogout is the button --
+' it asks first, then calls this. Split apart because fnVerifyLogin signs in as
+' two accounts in turn, and a check that has to be run unattended cannot stop on
+' a Yes/No box: driven over COM the dialog has nobody to click it and the caller
+' waits forever.
+Public Sub SignOut()
+    ClearSession
+    On Error Resume Next
+    DoCmd.Close acReport, "rptClearanceCertificate"
+    DoCmd.Close acReport, "rptReminderNotice"
+    DoCmd.Close acForm, "frmMain"
+    Err.Clear
+    On Error GoTo 0
+    DoCmd.OpenForm "frmLogin"
+End Sub
+
+' Close everything and shut Access down. Prompted, because it is the one
+' button on the form that cannot be undone by clicking again.
+Public Function fnQuit()
+    If MsgBox("Close the Student Clearance System?", _
+              vbQuestion + vbYesNo + vbDefaultButton2, "Exit") = vbYes Then
+        On Error Resume Next
+        DoCmd.ShowToolbar "Ribbon", acToolbarYes
+        Err.Clear
+        DoCmd.Quit acQuitSaveNone
+    End If
+End Function
+
+
+' =====================================================================
+' Dashboard. Every figure on it is an unbound label filled from a DAO
+' loop -- no continuous subform, which is what misbehaved in the first
+' cut of this front-end and only ever showed one office of five.
+' =====================================================================
+Public Function fnDashRefresh()
+    Dim f As Form
+    Set f = PgForm("frmDashboard")
+    If f Is Nothing Then Exit Function
+    DashFill f
+End Function
+
+' Put the picture of where an office is into an image control, from a path
+' stored in the database. The path is relative (`office-maps\DEAN.png`), so the
+' whole project folder can be copied to another PC and the pictures come with
+' it. A file that is not there leaves the frame empty rather than throwing: a
+' missing photo must never take the dashboard down.
+Private Sub SetOfficePicture(ByVal c As Control, ByVal relPath As String)
+    Dim fullPath As String
+    On Error Resume Next
+    If Len(Trim$(relPath)) = 0 Then
+        Err.Clear
+        Exit Sub
+    End If
+    fullPath = CurrentProject.Path & "\" & Replace(relPath, "/", "\")
+    If Dir$(fullPath) <> "" Then c.Picture = fullPath
+    Err.Clear
+End Sub
+
+Private Sub DashFill(ByVal f As Form)
+    Dim rs As DAO.Recordset
+    Dim i As Integer, j As Integer
+    Dim total As Long, n As Long, pct As Long, officesDone As Long
+    Dim fillW As Long, barClr As Long, brkClr As Long
+    On Error GoTo fail
+
+    ' The picture of the school, across the top of the page. Set on every fill,
+    ' like the office pictures, through the same resolver -- so dropping a new
+    ' campus.jpg beside the front-end changes the banner with no rebuild. A file
+    ' that is not there leaves the words behind the frame showing instead.
+    SetOfficePicture f("imgBanner"), "campus.jpg"
+
+    ' ---- the six tiles ---------------------------------------------
+    ' Pending is counted here and shown on its own tile because it is not a
+    ' shade of the other two: an office has looked at the student and put a
+    ' reason on file. Folded into "In progress" -- which is what used to
+    ' happen -- every held-up student disappeared from the tiles entirely,
+    ' and the page could read "10 students, 2 cleared, 3 in progress, 2 not
+    ' cleared" while three students sat unaccounted for.
+    '
+    ' The term goes up beside the page's own title, from the same gTermLabel
+    ' the chip in the title bar reads, so the two cannot say different things.
+    f!lblDashTerm.Caption = gTermLabel
+    Set rs = PTOpen("SELECT total_students, cleared_count, in_progress_count, " & _
+                    "pending_count, not_cleared_count, overdue_count " & _
+                    "FROM vw_dashboard_counts WHERE term_id = " & gTermId)
+    ' No clearances in this term at all means no row, not a row of zeros:
+    ' the view is built from clearance_signoffs.
+    If rs.EOF Then
+        total = 0
+        f!lblKpiTotal.Caption = "0"
+        f!lblKpiCleared.Caption = "0"
+        f!lblKpiInProgress.Caption = "0"
+        f!lblKpiPending.Caption = "0"
+        f!lblKpiNot.Caption = "0"
+        f!lblKpiOverdue.Caption = "0"
+    Else
+        total = Nz(rs!total_students, 0)
+        f!lblKpiTotal.Caption = Format$(total, "#,##0")
+        f!lblKpiCleared.Caption = Format$(Nz(rs!cleared_count, 0), "#,##0")
+        f!lblKpiInProgress.Caption = Format$(Nz(rs!in_progress_count, 0), "#,##0")
+        f!lblKpiPending.Caption = Format$(Nz(rs!pending_count, 0), "#,##0")
+        f!lblKpiNot.Caption = Format$(Nz(rs!not_cleared_count, 0), "#,##0")
+        f!lblKpiOverdue.Caption = Format$(Nz(rs!overdue_count, 0), "#,##0")
+    End If
+    rs.Close
+
+    ' ---- one card per clearing office ------------------------------
+    Set rs = PTOpen(ProgressSql())
+    i = 0
+    officesDone = 0
+    Do While Not rs.EOF And i < 5
+        i = i + 1
+        n = Nz(rs!total_students, 0)
+        pct = Nz(rs!pct, 0)
+        ' The bar measures how much is done, so it stays green: an office at 90%
+        ' cleared was painting its bar red merely because one student was outstanding,
+        ' which read as failure. What is outstanding is named in the tally line
+        ' instead, and the card's top band takes the colour, so the page can be
+        ' read for "which desk is behind" without reading any of the words.
+        If Nz(rs!not_cleared_count, 0) > 0 Then
+            brkClr = RED_TX
+        ElseIf Nz(rs!pending_count, 0) > 0 Then
+            brkClr = AMB_TX
+        ElseIf n > 0 And Nz(rs!cleared_count, 0) = n Then
+            officesDone = officesDone + 1
+            brkClr = GRN_MID
+        Else
+            brkClr = GRN_MID
+        End If
+        ' How full the bar is, and what colour it (and the outstanding-work line)
+        ' takes. These belong to the filler itself -- when the taller card block
+        ' was removed they went with it, and the bar painted at width zero.
+        barClr = IIf(pct >= 100, GRN_DEEP, GRN_MID)
+        If n = 0 Then
+            barClr = BRD_MD
+            brkClr = TXT_FNT
+        End If
+        fillW = 40 + CLng((TRACK_W - 40) * (pct / 100))
+        If fillW < 40 Then fillW = 40
+        If fillW > TRACK_W Then fillW = TRACK_W
+
+        DashCardVisible f, i, True
+        f("boxOAcc" & i).BackColor = brkClr
+        f("lblOfficeName" & i).Caption = Nz(rs!office_name, "")
+        ' The office is looked up by NAME: vw_office_progress carries office_name,
+        ' and asking it for office_code is one of the things that broke this page
+        ' before. SqlLit doubles the apostrophe in "Dean's Office".
+        f("lblOfficeLoc" & i).Caption = Nz(DLookup("location", "offices", _
+                                             "name = " & SqlLit(Nz(rs!office_name, ""))), "")
+        f("lblOfficeDet" & i).Caption = Nz(DLookup("details", "offices", _
+                                             "name = " & SqlLit(Nz(rs!office_name, ""))), "")
+        ' The picture of where the office is. SetOfficePicture resolves the stored
+        ' path against the folder the front-end is running from, and a file that is
+        ' not there leaves the frame empty instead of throwing.
+        SetOfficePicture f("imgOffice" & i), Nz(DLookup("image_path", "offices", _
+                                                        "name = " & SqlLit(Nz(rs!office_name, ""))), "")
+        ' The tally is two lines now that the percentage has moved up beside the
+        ' office's name: one line of "n of m cleared", one saying what the
+        ' remainder is. On one line the whole sentence ran past the edge of the
+        ' card and was cut off mid-word.
+        f("lblOfficeCount" & i).Caption = Nz(rs!cleared_count, 0) & " of " & n & " cleared"
+        If n = 0 Then
+            f("lblOfficeCount" & i).Caption = f("lblOfficeCount" & i).Caption & vbCrLf & _
+                                              "no students yet"
+        ElseIf pct < 100 Then
+            f("lblOfficeCount" & i).Caption = f("lblOfficeCount" & i).Caption & vbCrLf & _
+                Nz(rs!pending_count, 0) & " on hold, " & _
+                Nz(rs!not_cleared_count, 0) & " not cleared"
+        End If
+        f("lblOfficeCount" & i).ForeColor = brkClr
+        f("lblOfficePct" & i).Caption = pct & "%"
+        f("lblOfficePct" & i).ForeColor = barClr
+        f("boxOFill" & i).BackColor = barClr
+        f("boxOFill" & i).Width = fillW
+        rs.MoveNext
+    Loop
+    rs.Close
+
+    ' How many desks have finished, under the section's own name. Counted here
+    ' rather than in the loop above, so it is the term's figure and not the
+    ' last card's.
+    f!lblOfficeSummary.Caption = officesDone & " of " & i & " offices fully signed"
+
+    ' Fewer than five active offices: hide every control of the spare cards.
+    ' Hiding only the box leaves the rest of the card on screen -- a card here
+    ' is not a container, so its picture, its location and its tallies are
+    ' separate controls that happen to sit on top of the rectangle.
+    For j = i + 1 To 5
+        DashCardVisible f, j, False
+    Next j
+
+    ' ---- the most recent log entries -------------------------------
+    ' This is a PASS-THROUGH, so the SQL goes to MySQL and must be written in
+    ' MySQL's dialect. LogDetailExpr() is Jet's (IIf / InStr / Mid) and MySQL has
+    ' never heard of them: that was error 3146 "ODBC -- call failed", which took
+    ' the whole bottom of the dashboard down with it. Same trimming as the SQL
+    ' below, done with LOCATE / SUBSTRING / CASE.
+    Set rs = PTOpen("SELECT logged_at, action_code, action_name, " & _
+                    "COALESCE(user_name, '') AS user_name, " & _
+                    "COALESCE(student_name, '') AS student_name, " & _
+                    "CASE WHEN LOCATE(' - ', description) > 0 " & _
+                    "       THEN SUBSTRING(description, LOCATE(' - ', description) + 3) " & _
+                    "     WHEN description IS NULL OR description = action_code " & _
+                    "       OR action_code = 'LOGIN' OR description LIKE 'Student added:%' THEN '' " & _
+                    "     ELSE description END AS description " & _
+                    " FROM vw_activity_logs ORDER BY logged_at DESC LIMIT " & DASH_ROWS)
+    i = 0
+    Do While Not rs.EOF And i < DASH_ROWS
+        i = i + 1
+        f("lblAw" & i).Caption = Format$(rs!logged_at, "d mmm  h:nn AM/PM")
+        f("lblAa" & i).Caption = Nz(rs!action_name, "")
+        ChipColour f("lblAa" & i), Nz(rs!action_code, "")
+        f("lblAu" & i).Caption = rs!user_name
+        f("lblAd" & i).Caption = Trim$(rs!student_name & _
+            IIf(Len(rs!student_name & "") > 0 And Len(rs!description & "") > 0, " -- ", "") & _
+            rs!description)
+        rs.MoveNext
+    Loop
+    rs.Close
+
+    Do While i < DASH_ROWS
+        i = i + 1
+        f("lblAw" & i).Caption = ""
+        f("lblAa" & i).Caption = ""
+        f("lblAa" & i).BackColor = CLR_WHT
+        f("lblAa" & i).ForeColor = CLR_WHT
+        f("lblAu" & i).Caption = ""
+        f("lblAd" & i).Caption = IIf(i = 1, "Nothing has happened yet.", "")
+    Loop
+
+    If total = 0 Then
+        f!lblDashNote.Caption = "No students are enrolled in " & gTermLabel & " yet. " & _
+            IIf(gCanManage = "Y", "Add one from Add Student and it appears here.", _
+                                  "The Dean's Office enrols students.")
+    Else
+        f!lblDashNote.Caption = "Read from MySQL at " & Format$(Now, "h:nn:ss AM/PM") & _
+                               "   |   " & gTermLabel
+    End If
+    Exit Sub
+fail:
+    ' Capture the error FIRST. On Error Resume Next clears Err, which is why this
+    ' note used to read "Could not read the dashboard:" with nothing after it --
+    ' and why the failure could not be identified from the page.
+    Dim why As String
+    why = "error " & Err.Number & ": " & Err.Description
+    On Error Resume Next
+    f!lblDashNote.Caption = "Could not read the dashboard - " & why
+End Sub
+
+' One office card on the dashboard, whole. Every control has to be listed and
+' moved together, because a card here is NOT a container: boxOffice3 is a
+' rectangle that happens to sit under the rest, and hiding it hides nothing but
+' itself. The page carried that bug from the start -- its spare-card loop hid
+' the box, the bar and the fill, cleared three captions, and left the picture,
+' the location and the details on screen under an empty heading. Nothing ever
+' showed it, because there are always five active offices.
+Private Sub DashCardVisible(ByVal f As Form, ByVal i As Integer, ByVal show As Boolean)
+    Dim nm As Variant
+    On Error Resume Next
+    For Each nm In Array("boxOffice", "boxOAcc", "imgOffice", "lblOfficeName", _
+                         "lblOfficeLoc", "lblOfficeDet", "lblOfficeCount", _
+                         "lblOfficePct", "boxOTrack", "boxOFill")
+        f(CStr(nm) & i).Visible = show
+    Next nm
+    Err.Clear
+End Sub
+
+' The activity chips. Two codes carry meaning, the rest stay neutral.
+Private Sub ChipColour(ByVal c As Control, ByVal code As String)
+    Select Case code
+        Case "CLEARED":     c.BackColor = GRN_PALE: c.ForeColor = GRN_DARK
+        Case "NOT_CLEARED": c.BackColor = RED_BG:   c.ForeColor = RED_TX
+        Case "ADDED":       c.BackColor = GRN_TINT: c.ForeColor = GRN_MID
+        Case Else:          c.BackColor = HDR_BG:   c.ForeColor = TXT_MUT
+    End Select
+End Sub
+
+
+' =====================================================================
+' My Clearance -- the student's own page.
+'
+' One card per clearing office in offices.sort_order, so the student reads
+' them in the same order the certificate prints. Read-only from top to
+' bottom: a student signs nothing and nothing on this page writes.
+'
+' The card runs name, picture, location, details, status -- the same order
+' the dashboard cards use, and the order the question is actually asked in.
+' A student arrives wanting to know where to go, so the office's picture and
+' where it is come before the status word they already suspect.
+' =====================================================================
+
+' The office rows for one clearance. A pass-through, like the rest: the page
+' is a display and has no box to type in, so the read-only snapshot a
+' pass-through gives costs nothing here.
+Private Function MyGridSql(ByVal cid As Long) As String
+    MyGridSql = "SELECT signoff_id, row_no, office_name, office_location, office_details, " & _
+                "status_code, status_name, badge_class, signatory_name, signed_at, remarks " & _
+                "FROM vw_office_signoffs WHERE clearance_id = " & cid & " ORDER BY row_no"
+End Function
+
+' The badge colours, for a control that is not in a grid and so cannot carry
+' a format condition. Deliberately the same palette Badge() paints with in
+' basBuilder: a status must not mean two different colours on two pages.
+Private Sub StatusPaint(ByVal c As Control, ByVal code As String)
+    Select Case UCase$(Trim$(code))
+        Case "CLEARED":     c.BackColor = GRN_PALE: c.ForeColor = GRN_DARK
+        Case "IN_PROGRESS": c.BackColor = BLU_BG:   c.ForeColor = BLU_TX
+        Case "PENDING":     c.BackColor = AMB_BG:   c.ForeColor = AMB_TX
+        Case "NOT_CLEARED": c.BackColor = RED_BG:   c.ForeColor = RED_TX
+        Case Else:          c.BackColor = HDR_BG:   c.ForeColor = TXT_MUT
+    End Select
+End Sub
+
+' What to print where an office recorded nothing. A cleared office usually
+' has no reason to write anything; an office that has not decided yet reads
+' better saying so than showing an empty box.
+Private Function OfficeRemarkText(ByVal rmk As Variant, ByVal st As String) As String
+    Dim t As String
+    t = Trim$(Nz(rmk, ""))
+    If Len(t) > 0 Then
+        OfficeRemarkText = t
+    ElseIf st = "CLEARED" Then
+        OfficeRemarkText = "Signed off with nothing outstanding."
+    Else
+        OfficeRemarkText = "This office has not recorded anything yet."
+    End If
+End Function
+
+Private Sub MyClearanceLoad(ByVal f As Form)
+    Dim rs As DAO.Recordset
+    Dim i As Integer, cid As Long, n As Long, k As Long, pct As Long
+    Dim fillW As Long, barClr As Long, st As String, rmk As String
+    Dim d As Long, due As String
+    On Error GoTo fail
+
+    ' ---- who this is, and which term it is for ----------------------
+    ' Read from students, not from the clearance: a student with no
+    ' clearance for the current term still has a name, and the page has to
+    ' be able to say "you are not enrolled" without going blank.
+    Set rs = PTOpen("SELECT vs.full_name, vs.student_no, vs.year_label, " & _
+                    "vs.course_name, vs.course_code FROM vw_students vs " & _
+                    "WHERE vs.student_id = " & gStudentId)
+    If rs.EOF Then
+        f!lblMyWho.Caption = gUserName
+        f!lblMyMeta.Caption = ""
+    Else
+        f!lblMyWho.Caption = Nz(rs!full_name, gUserName)
+        f!lblMyMeta.Caption = Nz(rs!student_no, "") & "   |   " & _
+                              Nz(rs!year_label, "") & "   |   " & Nz(rs!course_code, "")
+    End If
+    rs.Close
+    f!lblMyTerm.Caption = "Clearance for " & gTermLabel
+
+    ' ---- the header: overall status, deadline, tally ---------------
+    cid = 0
+    Set rs = PTOpen("SELECT h.clearance_id, h.overall_status_code, h.overall_status_name, " & _
+                    "h.office_cleared, h.office_total, h.due_at, h.days_left, " & _
+                    "COALESCE(h.student_remarks, '') AS student_remarks " & _
+                    "FROM vw_clearance_header h WHERE h.term_id = " & gTermId & _
+                    " AND h.student_id = " & gStudentId)
+    If rs.EOF Then
+        f!lblMyOverall.Caption = "NOT ENROLLED"
+        StatusPaint f!lblMyOverall, ""
+        f!lblMyDue.Caption = "No clearance is open for this term."
+        f!lblMyCount.Caption = ""
+        f!txtMyRemarks.Value = Null
+        f!lblMyNote.Caption = "You have no clearance to process in " & gTermLabel & _
+            ". If that is wrong, ask the Registrar's Office."
+        For i = 1 To MY_CARDS
+            MyCardVisible f, i, False
+        Next i
+        rs.Close
+        Exit Sub
+    End If
+
+    cid = Nz(rs!clearance_id, 0)
+    st = Nz(rs!overall_status_code, "")
+    n = Nz(rs!office_total, 0)
+    k = Nz(rs!office_cleared, 0)
+    f!lblMyOverall.Caption = UCase$(Nz(rs!overall_status_name, "-"))
+    StatusPaint f!lblMyOverall, st
+    f!lblMyCount.Caption = k & " of " & n & " offices cleared"
+
+    ' The deadline, counted here rather than read from days_left: the column is
+    ' MySQL's DATEDIFF and correct over ODBC, but DateDiff in VBA uses the
+    ' same clock as the Date() the rest of this module compares against.
+    If IsNull(rs!due_at) Then
+        f!lblMyDue.Caption = "No deadline is set for this clearance."
+    Else
+        d = DateDiff("d", Date, Nz(rs!due_at, Date))
+        If d < 0 Then
+            due = "overdue by " & Abs(d) & IIf(Abs(d) = 1, " day", " days")
+        ElseIf d = 0 Then
+            due = "due today"
+        Else
+            due = d & IIf(d = 1, " day", " days") & " left"
+        End If
+        f!lblMyDue.Caption = "Due " & Format$(rs!due_at, "d mmm yyyy") & "   |   " & due
+    End If
+
+    rmk = Trim$(Nz(rs!student_remarks, ""))
+    If Len(rmk) = 0 Then rmk = "None on file."
+    f!txtMyRemarks.Value = rmk
+    rs.Close
+
+    ' The bar is the share of offices that have signed, and it stays green the
+    ' whole way: an office still to sign is work in progress, not a failure,
+    ' and a red bar would only worry the student reading it. Same reasoning as
+    ' the dashboard cards' bars.
+    pct = 0
+    If n > 0 Then pct = CLng(100 * k / n)
+    barClr = IIf(pct >= 100, GRN_DEEP, GRN_MID)
+    ' The track's own width, rather than a constant shared with the builder:
+    ' the two numbers can then never drift apart.
+    fillW = CLng(f!boxMyTrack.Width * pct / 100)
+    If fillW < 40 Then fillW = 40
+    f!boxMyFill.Width = fillW
+    f!boxMyFill.BackColor = barClr
+    f!lblMyCount.ForeColor = IIf(pct >= 100, GRN_DEEP, TXT_MD)
+
+    ' ---- one card per office ---------------------------------------
+    ' Read straight out, with no Rebind and no record source: this page is
+    ' built unbound, so there is nothing to keep in step with the query.
+    Set rs = PTOpen(MyGridSql(cid))
+    i = 0
+    Do While Not rs.EOF And i < MY_CARDS
+        i = i + 1
+        st = Nz(rs!status_code, "")
+        MyCardVisible f, i, True
+        f("lblMyName" & i).Caption = Nz(rs!office_name, "")
+        SetOfficePicture f("imgMyOffice" & i), Nz(DLookup("image_path", "offices", _
+                             "name = " & SqlLit(Nz(rs!office_name, ""))), "")
+        f("lblMyLoc" & i).Caption = Nz(rs!office_location, "")
+        f("lblMyDet" & i).Caption = Nz(rs!office_details, "")
+        f("lblMyStatus" & i).Caption = UCase$(Nz(rs!status_name, "-"))
+        StatusPaint f("lblMyStatus" & i), st
+        ' Who decided, then when -- the name a student asks for at the counter
+        ' is the useful half, so it gets the first line.
+        If Len(Nz(rs!signatory_name, "")) = 0 Then
+            f("lblMySign" & i).Caption = "No decision recorded yet"
+            f("lblMyWhen" & i).Caption = ""
+        Else
+            f("lblMySign" & i).Caption = Nz(rs!signatory_name, "")
+            If IsNull(rs!signed_at) Then
+                f("lblMyWhen" & i).Caption = "no date on file"
+            Else
+                f("lblMyWhen" & i).Caption = Format$(rs!signed_at, "d mmm yyyy")
+            End If
+        End If
+        f("lblMyRemark" & i).Caption = OfficeRemarkText(rs!remarks, st)
+        rs.MoveNext
+    Loop
+    rs.Close
+    Dim j As Integer
+    For j = i + 1 To MY_CARDS
+        MyCardVisible f, j, False
+    Next j
+
+    f!lblMyNote.Caption = "Read from MySQL at " & Format$(Now, "h:nn:ss AM/PM") & _
+                          "   |   " & gTermLabel & "   |   offices are listed in " & _
+                          "the order they appear on your certificate."
+    Exit Sub
+fail:
+    Dim why As String
+    why = "error " & Err.Number & ": " & Err.Description
+    On Error Resume Next
+    f!lblMyNote.Caption = "Could not read your clearance - " & why
+End Sub
+
+' One office's row, whole. Every control has to be listed and moved
+' together, because a card here is NOT a container: boxMyOffice3 is a
+' rectangle that happens to sit under the labels, and hiding it hides
+' nothing but itself. The dashboard works around this by clearing captions
+' and leaving the rest; on a page whose rows carry an office's picture, its
+' location and its details, leaving the rest means a row of stray text
+' under an empty heading.
+Private Sub MyCardVisible(ByVal f As Form, ByVal i As Integer, ByVal show As Boolean)
+    Dim nm As Variant
+    On Error Resume Next
+    For Each nm In Array("boxMyOffice", "imgMyOffice", "lblMyName", "lblMyLoc", _
+                         "lblMyDet", "lblMyStatus", "lblMySign", "lblMyWhen", _
+                         "lblMyRemark")
+        f(CStr(nm) & i).Visible = show
+    Next nm
+    Err.Clear
+End Sub
+
+
+' =====================================================================
+' Add Student. Bound straight to the linked students table in DataEntry
+' mode, so it is always sitting on a new record and nobody can overtype
+' somebody else's row.
+' =====================================================================
+Private Sub StudentInit(ByVal f As Form)
+    On Error Resume Next
+    f!created_by_user_id.DefaultValue = CStr(gUserId)
+    f!year_level.DefaultValue = "4"
+    ' The picker caches its list, so a student added a minute ago would be
+    ' missing from it.
+    f!cboFindStudent.Requery
+    f!cboFindStudent.Value = Null
+    ' Open ready to add, not sitting on the first student in the table: an
+    ' accidental Save must not rewrite somebody's record.
+    ' GoToRecord acts on whichever form is ACTIVE, and this page lives inside
+    ' frmMain's subBody -- so it acted on frmMain and the page never moved, which
+    ' meant "Clear the form" left the current student on screen and Save would
+    ' write over them. AddNew works on the form's own recordset: no focus needed,
+    ' no chance of hitting the wrong form.
+    If Not f.NewRecord Then f.Recordset.AddNew
+    f!lblStudentId.Caption = "(new)"
+    f!lblStudentMsg.ForeColor = TXT_MUT
+    f!lblStudentMsg.Caption = "Pick a student above to edit, or type a new one."
+    f!student_no.SetFocus
+    Err.Clear
+End Sub
+
+' Open the student chosen in the picker.
+Public Function fnStudentPick()
+    Dim f As Form, rs As DAO.Recordset, sid As Long
+    Set f = PgForm("frmStudent")
+    If f Is Nothing Then Exit Function
+    On Error Resume Next
+    sid = Nz(f!cboFindStudent.Value, 0)
+    If sid = 0 Then
+        Err.Clear
+        Exit Function
+    End If
+    Set rs = f.RecordsetClone
+    rs.FindFirst "student_id = " & sid
+    If Not rs.NoMatch Then f.Bookmark = rs.Bookmark
+    rs.Close
+    f!lblStudentMsg.ForeColor = TXT_MUT
+    f!lblStudentMsg.Caption = "Editing an existing student. Save writes over their record."
+    Err.Clear
+End Function
+
+' Keep the STUDENT ID chip -- and the picker -- level with whichever row the
+' form is sitting on. Runs on every row change.
+Public Function fnStudentCurrent()
+    Dim f As Form
+    Set f = PgForm("frmStudent")
+    If f Is Nothing Then Exit Function
+    On Error Resume Next
+    If f.NewRecord Then
+        f!lblStudentId.Caption = "(new)"
+    ElseIf IsNull(f!student_id.Value) Then
+        f!lblStudentId.Caption = "(none)"
+    Else
+        f!lblStudentId.Caption = CStr(f!student_id.Value)
+        f!cboFindStudent.Value = f!student_id.Value
+    End If
+    Err.Clear
+End Function
+
+' The id MySQL gave a student. Read through a pass-through query rather than
+' from the form: by the time this is asked the form may have been requeried on
+' to a different row, and the query is always right.
+Private Function StudentIdOf(ByVal sno As String) As Long
+    Dim rs As DAO.Recordset
+    On Error Resume Next
+    Set rs = PTOpen("SELECT student_id FROM students WHERE student_no = " & SqlLit(sno))
+    If Not rs.EOF Then StudentIdOf = Nz(rs!student_id, 0)
+    rs.Close
+    Err.Clear
+End Function
+
+Private Sub Complain(ByVal f As Form, ByVal ctlName As String, ByVal msg As String)
+    On Error Resume Next
+    f!lblStudentMsg.ForeColor = RED_TX
+    f!lblStudentMsg.Caption = msg
+    f(ctlName).SetFocus
+    Err.Clear
+End Sub
+
+Public Function fnStudentSave()
+    Dim f As Form, sno As String, wasNew As Boolean, stId As Long
+    Set f = PgForm("frmStudent")
+    If f Is Nothing Then Exit Function
+    On Error GoTo fail
+
+    ' Which of the two jobs this is: a new student, or an edit of the one the
+    ' picker opened. The wording of the message and nothing else depends on it.
+    wasNew = f.NewRecord
+
+    If Not (wasNew Or f.Dirty) Then
+        f!lblStudentMsg.ForeColor = TXT_MUT
+        f!lblStudentMsg.Caption = "Nothing typed in yet."
+        Exit Function
+    End If
+
+    ' Checked here rather than left to MySQL, so the message names the box
+    ' and puts the cursor in it instead of quoting a constraint.
+    If Len(Trim$(Nz(f!student_no.Value, ""))) = 0 Then
+        Complain f, "student_no", "A student number is required.": Exit Function
+    End If
+    If Len(Trim$(Nz(f!last_name.Value, ""))) = 0 Then
+        Complain f, "last_name", "A last name is required.": Exit Function
+    End If
+    If Len(Trim$(Nz(f!first_name.Value, ""))) = 0 Then
+        Complain f, "first_name", "A first name is required.": Exit Function
+    End If
+    If IsNull(f!course_id.Value) Then
+        Complain f, "course_id", "Pick a course.": Exit Function
+    End If
+
+    ' Year level is not on the form: everyone here is Fourth Year, because
+    ' clearance is graduating business. It is written rather than asked for.
+    If IsNull(f!year_level.Value) Then f!year_level.Value = 4
+    If IsNull(f!created_by_user_id.Value) Then f!created_by_user_id.Value = gUserId
+    f!updated_at.Value = Now()
+
+    ' Nationality is written for the same reason year level is. The box
+    ' carries "Filipino" as its own default, and that default is an
+    ' expression Access evaluates -- one that used to be written as the bare
+    ' word Filipino, which Access reads as a reference to a field or function
+    ' of that name. It evaluated to an error instead of a value, so it never
+    ' applied, and every student added before the fix is on file with an
+    ' empty nationality. Writing it here means the column holds what the form
+    ' promises even if nobody touches the box.
+    '
+    ' Only on a new record: an edit that clears the box on purpose means it.
+    If wasNew And Len(Trim$(Nz(f!nationality.Value, ""))) = 0 Then
+        f!nationality.Value = "Filipino"
+    End If
+
+    sno = Trim$(f!student_no.Value)
+    f.Dirty = False                 ' saves without needing the focus
+
+    ' Requery and then walk back to the row: the form is editable now, and a
+    ' requery would otherwise leave the user sitting on somebody else entirely.
+    f.Requery
+    GotoStudent f, sno
+    stId = StudentIdOf(sno)
+    f!lblStudentId.Caption = CStr(stId)
+    f!cboFindStudent.Requery
+    f!cboFindStudent.Value = stId
+    f!created_by_user_id.DefaultValue = CStr(gUserId)
+    f!lblStudentMsg.ForeColor = GRN_DARK
+    If wasNew Then
+        ' The account is named in the message because the administrator is
+        ' the only person who can tell the student what it is -- there is no
+        ' password-reset screen, and the password is not a secret the system
+        ' keeps from them.
+        f!lblStudentMsg.Caption = sno & " saved and enrolled in " & gTermLabel & _
+                                  " -- all five offices In progress, due in three weeks." & _
+                                  "   |   Sign-in created: " & sno & " / their last name."
+    Else
+        f!lblStudentMsg.Caption = sno & " updated."
+    End If
+    Exit Function
+fail:
+    MsgBox "Could not save this student." & vbCrLf & vbCrLf & Err.Description & _
+           vbCrLf & vbCrLf & "A student number that is already on file is the " & _
+           "usual cause.", vbExclamation, "Not saved"
+    On Error Resume Next
+    f!lblStudentMsg.ForeColor = RED_TX
+    f!lblStudentMsg.Caption = "Not saved."
+End Function
+
+' A blank form for the next student. Separate from Save so an accidental
+' click cannot discard a half-typed edit without being asked first.
+Public Function fnStudentNew()
+    Dim f As Form
+    Set f = PgForm("frmStudent")
+    If f Is Nothing Then Exit Function
+    On Error Resume Next
+    If f.Dirty Then
+        If MsgBox("Discard what you have typed?", _
+                  vbQuestion + vbYesNo + vbDefaultButton2, "Clear the form") <> vbYes Then
+            Exit Function
+        End If
+        f.Undo
+    End If
+    ' GoToRecord acts on whichever form is ACTIVE, and this page lives inside
+    ' frmMain's subBody -- so it acted on frmMain and the page never moved, which
+    ' meant "Clear the form" left the current student on screen and Save would
+    ' write over them. AddNew works on the form's own recordset: no focus needed,
+    ' no chance of hitting the wrong form.
+    If Not f.NewRecord Then f.Recordset.AddNew
+    f!cboFindStudent.Value = Null
+    f!created_by_user_id.DefaultValue = CStr(gUserId)
+    f!year_level.DefaultValue = "4"
+    f!lblStudentId.Caption = "(new)"
+    f!lblStudentMsg.ForeColor = TXT_MUT
+    f!lblStudentMsg.Caption = "Blank form ready - year level is Fourth Year by default."
+    f!student_no.SetFocus
+    Err.Clear
+End Function
+
+
+' =====================================================================
+' Clearance Processing -- the working screen.
+' =====================================================================
+Private Sub ClearanceInit(ByVal f As Form)
+    Dim showAll As Boolean
+    On Error GoTo fail
+    ' Only a role that owns the whole clearance needs to see every other
+    ' office's row. A signatory only ever changes its own.
+    showAll = (gRoleCode = "DEAN" Or gRoleCode = "ADMIN")
+
+    f!lblHdrOffice.Caption = UCase$(OfficeShort(gOfficeName))
+    f!subDetails.Visible = showAll
+    f!lblDetailNote.Visible = showAll
+    f!lblNoDetail.Visible = Not showAll
+    f!lblNoDetail.Caption = "Only the Dean's Office and an administrator see the other " & _
+                            "offices. You are signing for " & gOfficeName & "."
+    f!txtSearch.Value = Null
+    gDetailCid = -1
+    gLastSearch = ""
+    ' gCurSignoff is deliberately NOT reset here. The row marker lives in the
+    ' grid's own statement, so coming back to this page finds the row that was
+    ' picked last time still highlighted -- which is what a person expects.
+    ' ApplyScope clears it at sign-in.
+    ' Arm the search timer here as well as in the build. The stored form
+    ' carries the interval, but this page only ever runs as a subform of
+    ' frmMain, and re-asserting it on the instance costs nothing and removes
+    ' any doubt that the thing watching the box is running.
+    f.TimerInterval = 400
+    GridFilter f, ""
+    GridCount f, ""
+    ClearanceShow f
+    Exit Sub
+fail:
+    MsgBox "Could not load the clearance list." & vbCrLf & vbCrLf & Err.Description, _
+           vbExclamation, "Clearance Processing"
+End Sub
+
+' Any bound-control read on a form sitting on no records raises 3021 "no current
+' record", and every button on the clearance page opens by asking which row is
+' selected. Asking through here answers Null instead of throwing, so they can
+' all say "click a student first": on an empty term the Certificate button used
+' to reach the VBA error dialog instead of that sentence.
+Private Function Sel(ByVal f As Form, ByVal ctlName As String) As Variant
+    On Error Resume Next
+    Sel = f(ctlName).Value
+    Err.Clear
+End Function
+
+
+' Fill in the footer for whichever row the grid is sitting on.
+'
+' The empty state is written FIRST and a real row overwrites it, because a form
+' sitting on no records -- a term with no students yet, or a search that matched
+' nothing -- raises 3021 "no current record" on the very first bound read. With
+' the captions set after that read, the error jumped past all of them and left
+' the panel blank and unlabelled instead of saying no student was selected.
+Private Sub ClearanceShow(ByVal f As Form)
+    Dim sno As String
+    f!lblSelName.Caption = "No student selected"
+    f!lblSelMeta.Caption = ""
+    f!lblSelIds.Caption = ""
+    f!lblSelStatus.Caption = ""
+    ShowRemarks f, Null, Null
+
+    On Error GoTo done
+    sno = Nz(Sel(f, "student_no"), "")
+    If Len(sno) = 0 Then
+        ShowOffices f, 0
+        Exit Sub
+    End If
+    f!lblSelName.Caption = Nz(f!full_name.Value, "")
+    f!lblSelMeta.Caption = sno & "   |   " & Nz(f!year_label.Value, "") & _
+                           "   |   " & Nz(f!course_code.Value, "")
+    f!lblSelIds.Caption = "Student ID " & Nz(f!student_id.Value, 0) & _
+                          ", Clearance ID " & Nz(f!clearance_id.Value, 0)
+    f!lblSelStatus.Caption = OfficeShort(gOfficeName) & ": " & _
+                             Nz(f!office_status_name.Value, "-") & _
+                             "        Overall: " & Nz(f!overall_status_name.Value, "-") & _
+                             DueLine(f)
+    ' The certificate is the Registrar's to issue, so only their page offers the
+    ' buttons. The refusal itself lives in CertificateBlocked -- this is so nobody
+    ' else is invited to try. Set here because this runs for whichever row the page
+    ' is showing, which is exactly when the answer can change.
+    f!cmdCert.Visible = (InStr(1, Nz(gOfficeName, ""), "Registrar") > 0)
+    f!cmdCertPdf.Visible = f!cmdCert.Visible
+    ShowRemarks f, Nz(f!student_remarks.Value, ""), Nz(f!office_remarks.Value, "")
+    ShowOffices f, Nz(f!clearance_id.Value, 0)
+done:
+End Sub
+
+' The three-week deadline, as a tail for the selected-student line:
+' "   |   Due 18 Oct 2026 - 20 days left", or "overdue by 3 days".
+'
+' Read through Sel(), the same lookup every other value on this page uses: a
+' control if one is named that, and otherwise the field of the grid's own row.
+' due_at is a field, so it comes back. It used to come off three hidden boxes
+' (hidDueAt, hidDaysLeft, hidIsOverdue) and Access dropped all three out of the
+' saved form, so this line printed nothing at all and said nothing about it.
+Private Function DueLine(ByVal f As Form) As String
+    Dim d As Long, overdue As Boolean, due As Variant
+    On Error Resume Next
+    due = Sel(f, "due_at")
+    If IsNull(due) Then
+        Err.Clear
+        Exit Function
+    End If
+    ' Counted here, in Access, rather than read from the grid's days_left column:
+    ' the Jet DateDiff in that query comes back as zero over ODBC, so every student
+    ' looked as though their deadline were today.
+    d = DateDiff("d", Date, CDate(due))
+    overdue = (d < 0)
+    DueLine = "   |   Due " & Format(CDate(due), "d mmm yyyy")
+    If overdue Then
+        DueLine = DueLine & " - overdue by " & Abs(d) & IIf(Abs(d) = 1, " day", " days")
+    ElseIf d <= 0 Then
+        DueLine = DueLine & " - due today"
+    Else
+        DueLine = DueLine & " - " & d & IIf(d = 1, " day", " days") & " left"
+    End If
+    Err.Clear
+End Function
+
+' The two remark boxes on the footer, refilled for whichever row the panel is
+' showing.
+'
+' Guarded on the focus, and that guard is the whole point: this runs on every
+' row change AND on the search timer's refresh, and writing over a box that
+' somebody is typing into would eat what they wrote before they could save it.
+' That is exactly what "the Student Remarks field does not work" looks like
+' from the other side of the screen.
+Private Sub ShowRemarks(ByVal f As Form, ByVal studentRmk As Variant, ByVal officeRmk As Variant)
+    If Not CtlFocused("txtStudentRemarks") Then
+        f!txtStudentRemarks.Value = studentRmk
+    End If
+    If Not CtlFocused("txtOfficeRemarks") Then
+        f!txtOfficeRemarks.Value = officeRmk
+    End If
+End Sub
+
+' Does that control on the clearance page hold the focus?
+'
+' basApp's own copy: the harness module in basBuilder has one too, but a
+' module-level Private belongs to its own module and reaching across for it
+' does not compile -- which is precisely how this last bug announced itself.
+Private Function CtlFocused(ByVal nm As String) As Boolean
+    On Error Resume Next
+    CtlFocused = (Forms("frmClearance").ActiveControl.Name = nm)
+    Err.Clear
+End Function
+
+' Repoint the all-offices panel. A client-side Filter cannot touch a form
+' bound to a pass-through snapshot -- it is accepted and ignored, which is
+' why the first cut of this panel always came up empty -- so the query
+' itself is rewritten. Skipped when the student has not changed, because
+' this is one ODBC round trip and arrow keys fire it.
+Private Sub ShowOffices(ByVal f As Form, ByVal cid As Long)
+    On Error Resume Next
+    If Not f!subDetails.Visible Then Exit Sub
+    If cid = gDetailCid Then Exit Sub
+    gDetailCid = cid
+    Rebind f!subDetails.Form, "ClearanceSignoffs", DetailsSql(cid)
+    ' cid 0 is "no row selected" -- every real grid row has a clearance. Saying
+    ' so beats leaving the corner of an empty panel blank.
+    If cid = 0 Then
+        f!lblDetailNote.Caption = "Select a student above."
+    Else
+        f!lblDetailNote.Caption = OfficeTally(f!subDetails.Form)
+    End If
+    Err.Clear
+End Sub
+
+' "clearance #7" told a signatory nothing. This counts the rows the panel has
+' just fetched -- no extra round trip -- and says the one thing they want at a
+' glance: how close this student is to being fully cleared.
+Private Function OfficeTally(ByVal sub_ As Form) As String
+    Dim rs As Object, n As Long, k As Long
+    On Error Resume Next
+    Set rs = sub_.RecordsetClone
+    If rs Is Nothing Then Exit Function
+    Do While Not rs.EOF
+        n = n + 1
+        If Nz(rs!status_code, "") = "CLEARED" Then k = k + 1
+        rs.MoveNext
+    Loop
+    Set rs = Nothing
+    If n > 0 Then OfficeTally = k & " of " & n & " offices cleared"
+End Function
+
+Public Function fnClearanceCurrent()
+    Dim f As Form
+    Set f = PgForm("frmClearance")
+    If f Is Nothing Then Exit Function
+    ClearanceShow f
+    ' The tint itself is not set here. Every background row is painted by the
+    ' same controls, so "which row is picked" is decided by the is_selected
+    ' column of the grid's own query and a format condition that reads it.
+    ' Refreshing it is fnClearancePickRow's job, and that only has work to do
+    ' when the picked row actually changes -- see its note.
+    f.Repaint
+End Function
+
+' Point the grid at a rebuilt statement -- and make sure it really re-reads it.
+'
+' A bare "change the QueryDef's SQL, then Requery" is not enough here. The form
+' is BOUND to ClearanceGrid while this runs, and Access accepts the new
+' statement and goes on serving the old one. That is not theory: it is what the
+' row marker did -- fnClearancePickRow set the id, the SQL was rebuilt with it,
+' and the grid still read 'N' on every row. Unbinding the form for the length of
+' the swap is the version that always takes.
+'
+' The unbind is why selecting flashed "#Name?" across the whole grid, and it is
+' worth being exact about why, because it is not a fault in the swap. Unbinding
+' to "" leaves every bound control on the form with NO FIELD to read, and Access
+' paints each one as "#Name?" -- correctly, since there is genuinely nothing
+' there. So the form is bound to the SAME STATEMENT WITH NO ROWS instead: every
+' column still resolves, the fields exist, and there is no error to paint. The
+' swap then lands on the rebuilt grid exactly as before.
+'
+' The obvious alternative, Application.Echo False across the unbind, is wrong
+' here and cost an afternoon: this procedure is reached from the search box's
+' TIMER as well as from a click, and neither Echo nor an f.Repaint may be used
+' from that path. A failure there cannot be caught by anything -- it reaches the
+' COM boundary as 0x800A9C68 and takes the whole run down. This way needs neither.
+Private Sub ResetGridSql(ByVal f As Form)
+    Dim wasOn As Boolean, flt As String
+    On Error Resume Next
+    ' Unbinding the form drops its Filter, and the search box keeps one on the
+    ' grid -- so it is taken down and put back. Losing the search on every click
+    ' would be worse than the highlight is good.
+    wasOn = f.FilterOn
+    flt = Nz(f.Filter, "")
+    f.RecordSource = "SELECT * FROM ClearanceGrid WHERE 1 = 0"
+    CurrentDb.QueryDefs("ClearanceGrid").sql = GridSql()
+    f.RecordSource = "ClearanceGrid"
+    If Len(flt) > 0 Then
+        f.Filter = flt
+        f.FilterOn = wasOn
+    End If
+    Err.Clear
+End Sub
+
+' The user clicked a row: move the highlight onto it.
+'
+' Called from the OnClick of every grid cell, not from OnCurrent. OnCurrent
+' fires for the arrow keys too, and this has to rebuild and re-read the grid to
+' change the marker -- which moves the current record and fires OnCurrent again,
+' so driving it from there would be a loop. A click is unambiguous: one re-read,
+' on the one event that means "this is the row I mean".
+'
+' Returns "" on success or the sentence to show, so a check can call it the way
+' the form does.
+Public Function fnClearancePickRow() As String
+    Dim f As Form, sid As Long, sno As String
+    Set f = PgForm("frmClearance")
+    If f Is Nothing Then Exit Function
+    On Error GoTo fail
+
+    sid = Nz(Sel(f, "signoff_id"), 0)
+    If sid = 0 Then Exit Function               ' nothing picked yet
+    If sid = gCurSignoff Then Exit Function     ' already highlighted; no work
+
+    sno = Nz(Sel(f, "student_no"), "")
+    gCurSignoff = sid
+    gDetailCid = -1
+    ResetGridSql f
+    ' The re-read lands the form back at the top of the list; walk it back to the
+    ' row the user clicked, exactly as the search and the status buttons do. This
+    ' is inside ResetGridSql's Echo window only if it happens to still be open --
+    ' it is not, and it does not need to be: the walk-back moves the highlight,
+    ' it does not unbind anything, so there is no "#Name?" to show. What the user
+    ' sees is the grid on the row they clicked, which is where it already was.
+    GotoStudent f, sno
+    ClearanceShow f
+    f.Repaint
+    Err.Clear
+    Exit Function
+fail:
+    fnClearancePickRow = "Could not highlight that row: " & Err.Description
+End Function
+
+Private Sub GridCount(ByVal f As Form, ByVal search As String)
+    Dim n As Long
+    On Error Resume Next
+    n = RowCount(f)
+    If n = 0 Then
+        If Len(search) > 0 Then
+            f!lblCount.Caption = "Nothing matches """ & search & """ in " & gOfficeName & "."
+        Else
+            f!lblCount.Caption = "No students are enrolled in " & gTermLabel & " yet."
+        End If
+    ElseIf Len(search) > 0 Then
+        f!lblCount.Caption = n & IIf(n = 1, " match", " matches") & " for """ & _
+                             search & """   |   Show all clears the search."
+    Else
+        f!lblCount.Caption = n & IIf(n = 1, " student", " students") & " in " & _
+                             gOfficeName & " for " & gTermLabel & "."
+    End If
+    Err.Clear
+End Sub
+
+Public Function fnClearanceSearch()
+    Dim f As Form, s As String
+    Set f = PgForm("frmClearance")
+    If f Is Nothing Then Exit Function
+    On Error GoTo fail
+    s = Trim$(Nz(f!txtSearch.Value, ""))
+    gDetailCid = -1
+    gLastSearch = s
+    GridFilter f, s
+    GridCount f, s
+    ClearanceShow f
+    ' Caret back in the box, two reasons: another search is one keystroke
+    ' away, and the Search button never stays focused -- a themed Access
+    ' button holding the focus paints itself light blue with a washed-out
+    ' caption, which is what made the search row look broken.
+    On Error Resume Next
+    f!txtSearch.SetFocus
+    Err.Clear
+    Exit Function
+fail:
+    MsgBox "Could not run that search." & vbCrLf & vbCrLf & Err.Description, _
+           vbExclamation, "Search"
+End Function
+
+Public Function fnClearanceShowAll()
+    Dim f As Form
+    Set f = PgForm("frmClearance")
+    If f Is Nothing Then Exit Function
+    On Error Resume Next
+    f!txtSearch.Value = Null
+    Err.Clear
+    gDetailCid = -1
+    gLastSearch = ""
+    GridFilter f, ""
+    GridCount f, ""
+    ClearanceShow f
+    ' Same courtesy as fnClearanceSearch: the box is where the next action
+    ' starts, and it keeps the button from sitting focused.
+    f!txtSearch.SetFocus
+    Err.Clear
+End Function
+
+' Live search -- the box is wired to this on OnChange, so the grid filters on
+' every keystroke.
+'
+' Deliberately no SetFocus here: pulling focus back mid-keystroke would break
+' typing. Search and Show all still do that, and they remain the way to
+' submit and clear.
+Public Function fnClearanceLive()
+    Dim f As Form, s As String
+    Set f = PgForm("frmClearance")
+    If f Is Nothing Then Exit Function
+    On Error Resume Next
+    s = Trim$(Nz(f!txtSearch.Value, ""))
+    gDetailCid = -1
+    gLastSearch = s
+    GridFilter f, s
+    GridCount f, s
+    ClearanceShow f
+    Err.Clear
+End Function
+
+' The timer that watches the search box.
+'
+' frmClearance runs this every 400ms while it is open (frm.OnTimer), and it
+' filters when -- and only when -- the box holds something the grid was not
+' already filtered by. Between its own events and this, the list follows the
+' box no matter how the text got there: typed, pasted, or set from a script.
+'
+' Why both. The box's OnChange and AfterUpdate are the fast path and fire for
+' a person, but they are exactly the one part of this page no test can reach:
+' assigning .Value fires neither, and Access ignores posted keystrokes while
+' it is being driven over COM, so a scripted check of "typing works" cannot
+' exist. "Search by name does not work" was reported twice on the strength of
+' that blind spot and nothing in a test could confirm or deny it. A timer is
+' the part Access drives itself, so this behaviour is checkable: put text in
+' the box, wait for a tick, and the grid must have followed. Keep it cheap --
+' the comparison below is the common case and it does nothing at all.
+Public Function fnClearancePoll()
+    Dim f As Form, s As String
+    Set f = PgForm("frmClearance")
+    If f Is Nothing Then Exit Function
+    On Error Resume Next
+    s = Trim$(Nz(f!txtSearch.Value, ""))
+    If StrComp(s, gLastSearch, vbBinaryCompare) = 0 Then
+        ' Already what the grid shows: nothing to do, and nothing to wait for.
+        gPollText = s
+        gPollTicks = 0
+        Err.Clear
+        Exit Function
+    End If
+    If StrComp(s, gPollText, vbBinaryCompare) <> 0 Then
+        ' The box moved since the last tick: they may still be typing. Note the
+        ' new text and wait.
+        gPollText = s
+        gPollTicks = 0
+        Err.Clear
+        Exit Function
+    End If
+    gPollTicks = gPollTicks + 1
+    If gPollTicks < 2 Then
+        Err.Clear
+        Exit Function
+    End If
+    gPollTicks = 0
+    gDetailCid = -1
+    gLastSearch = s
+    GridFilter f, s
+    GridCount f, s
+    ClearanceShow f
+    Err.Clear
+End Function
+
+' The id of the log row the highlight is on, in the corner of the page. The
+' grid is read-only, so this is what the arrow keys drive.
+Public Function fnLogsCurrent()
+    Dim f As Form
+    Set f = PgForm("frmLogs")
+    If f Is Nothing Then Exit Function
+    On Error Resume Next
+    If IsNull(f!log_id.Value) Then
+        f!lblLogId.Caption = ""
+    Else
+        f!lblLogId.Caption = "Log entry " & f!log_id.Value
+    End If
+    Err.Clear
+End Function
+
+' The STUDENT REMARKS box: the remark that belongs to the student rather than
+' to an office, and the one the certificate prints under STUDENT REMARKS.
+'
+' Until now there was no way to type it. The box was a locked display of
+' clearances.remarks that nothing ever wrote, which is why the certificate's
+' STUDENT REMARKS section always came out empty. Returns "" on success, or
+' the sentence to show -- the button wraps it in a MsgBox, the verification
+' harness calls it directly (a modal box is unanswerable over COM).
+Public Function StudentRemarksSave() As String
+    Dim f As Form, cid As Long, sno As String, rmk As String
+    Set f = PgForm("frmClearance")
+    If f Is Nothing Then Exit Function
+    On Error GoTo fail
+
+    cid = Nz(Sel(f, "clearance_id"), 0)
+    If cid = 0 Then
+        StudentRemarksSave = "Click a student in the list first."
+        Exit Function
+    End If
+    sno = Nz(Sel(f, "student_no"), "")
+    rmk = Trim$(Nz(f!txtStudentRemarks.Value, ""))
+
+    PTExec "UPDATE clearances SET remarks = " & _
+           IIf(Len(rmk) = 0, "NULL", SqlLit(rmk)) & _
+           " WHERE clearance_id = " & cid
+
+    ' Re-read so the box shows exactly what was stored -- NULL comes back
+    ' empty -- and the certificate, which reads the same column, prints it.
+    gDetailCid = -1
+    f.Requery
+    GotoStudent f, sno
+    ClearanceShow f
+    StudentRemarksSave = ""
+    Exit Function
+fail:
+    StudentRemarksSave = "Could not save the student remarks: " & Err.Description
+End Function
+
+Public Function fnSaveStudentRemarks()
+    Dim msg As String
+    msg = StudentRemarksSave()
+    If Len(msg) = 0 Then
+        MsgBox "Student remarks saved. The certificate prints them.", _
+               vbInformation, "Saved"
+    Else
+        MsgBox msg, vbInformation, "Student remarks"
+    End If
+End Function
+
+' The one entry point behind Cleared / Pending / Not cleared. The upsert,
+' the overall-status recompute and the audit row all happen inside
+' sp_set_office_clearance, so the button cannot get it half right.
+'
+' The button opens frmMarkClearance -- the mockup's Confirm panel: the
+' student restated, the remark box pre-loaded with whatever is already
+' stored, Cancel and Confirm. The dialog itself calls the procedure, so
+' Cancelling writes nothing at all. The remark used to be typed into a box
+' on this form; the panel is where it is typed now.
+Public Function fnSetStatus(ByVal statusCode As String)
+    Dim f As Form, sno As String
+    Set f = PgForm("frmClearance")
+    If f Is Nothing Then Exit Function
+    On Error GoTo fail
+
+    sno = Nz(Sel(f, "student_no"), "")
+    If Len(sno) = 0 Then
+        MsgBox "Click a student in the list first.", vbInformation, "Nothing selected"
+        Exit Function
+    End If
+
+    ' acDialog: the panel is modal, and the call below resumes when it
+    ' closes -- after Confirm has saved, or after Cancel has not.
+    gMarkSaved = False
+    DoCmd.OpenForm "frmMarkClearance", , , , , acDialog, sno & "|" & statusCode
+
+    ' Refresh either way: after Confirm the row has changed, after Cancel
+    ' nothing has, and one requery covers both.
+    gDetailCid = -1
+    f.Requery
+    GotoStudent f, sno
+    ClearanceShow f
+    If gMarkSaved Then
+        f!lblSelStatus.Caption = f!lblSelStatus.Caption & "        saved " & _
+                                 Format$(Now, "h:nn AM/PM")
+    End If
+    Exit Function
+fail:
+    MsgBox "Could not save that status." & vbCrLf & vbCrLf & Err.Description, _
+           vbExclamation, "MySQL rejected the change"
+End Function
+
+
+' =====================================================================
+' frmMarkClearance -- the Confirm panel.
+'
+' Everything it needs arrives in OpenArgs, "studentNo|STATUS", so the
+' form can be opened on its own. That is also how the build's
+' verification harness drives it: non-modally, then fnMarkConfirm, so
+' no modal dialog ever blocks an unattended run -- the same reason
+' fnLogout was split from SignOut.
+' =====================================================================
+Private Function StatusTitle(ByVal code As String) As String
+    Select Case code
+        Case "CLEARED":     StatusTitle = "Mark as Cleared"
+        Case "NOT_CLEARED": StatusTitle = "Mark as Not Cleared"
+        Case "IN_PROGRESS": StatusTitle = "Mark as In progress"
+        Case "PENDING":     StatusTitle = "Mark as Pending"
+        Case Else:          StatusTitle = "Mark as " & Replace(code, "_", " ")
+    End Select
+End Function
+
+Public Function fnMarkLoad()
+    Dim f As Form, parts() As String, sno As String, st As String
+    Dim rs As DAO.Recordset
+    On Error GoTo fail
+    Set f = Forms("frmMarkClearance")
+    parts = Split(Nz(f.OpenArgs, ""), "|")
+    If UBound(parts) < 1 Then
+        DoCmd.Close acForm, "frmMarkClearance"
+        Exit Function
+    End If
+    sno = parts(0)
+    st = parts(1)
+
+    f.Caption = StatusTitle(st)
+    f!lblTitle.Caption = StatusTitle(st)
+
+    ' One read fills the student strip and pre-loads the remark already on
+    ' file, so the signatory can see what they are about to overwrite.
+    Set rs = PTOpen("SELECT full_name, student_no, COALESCE(office_remarks, '') AS office_remarks " & _
+                    "FROM vw_clearance_by_office WHERE term_id = " & gTermId & _
+                    " AND office_id = " & gOfficeId & " AND student_no = " & SqlLit(sno))
+    If rs.EOF Then
+        f!lblStudent.Caption = "Student: " & sno
+        f!txtRemarks.Value = Null
+    Else
+        f!lblStudent.Caption = "Student: " & rs!full_name & " (" & rs!student_no & ")"
+        If Len(Nz(rs!office_remarks, "")) > 0 Then f!txtRemarks.Value = rs!office_remarks
+    End If
+    rs.Close
+
+    f!lblSigner.Caption = "Recorded as " & gUserName & "   |   " & gOfficeName & "   |   " & gTermLabel
+    f!lblMsg.Caption = ""
+    f!txtRemarks.SetFocus
+    Exit Function
+fail:
+    f!lblMsg.ForeColor = RED_TX
+    f!lblMsg.Caption = "Could not load this student: " & Err.Description
+End Function
+
+' Confirm. Writes through sp_set_office_clearance and closes; the
+' caller refreshes afterwards. On failure the panel stays open with the
+' reason in lblMsg rather than closing over an unsaved decision.
+Public Function fnMarkConfirm()
+    Dim f As Form, parts() As String, sno As String, st As String, rmk As String
+    Set f = Forms("frmMarkClearance")
+    On Error GoTo fail
+    parts = Split(Nz(f.OpenArgs, ""), "|")
+    sno = parts(0)
+    st = parts(1)
+    rmk = Trim$(Nz(f!txtRemarks.Value, ""))
+
+    ' A student turned away with no reason on file cannot act on it, and the
+    ' remark is what the certificate and the printed notice both show.
+    '
+    ' Pending is held to the same rule as Not cleared, and for the same
+    ' reason: "on hold" tells the student nothing they can act on. Pending is
+    ' the status an office uses for the small, fixable hold -- a book still
+    ' out, a form not handed in -- and the whole value of it is the sentence
+    ' naming what to bring back. An empty one is worse than no status at all,
+    ' because it stops the student asking.
+    If Len(rmk) = 0 Then
+        If st = "NOT_CLEARED" Then
+            f!lblMsg.ForeColor = RED_TX
+            f!lblMsg.Caption = "Type what is outstanding before marking this student not " & _
+                               "cleared -- that remark is what the student sees on the " & _
+                               "notice and the certificate."
+            f!txtRemarks.SetFocus
+            Exit Function
+        ElseIf st = "PENDING" Then
+            f!lblMsg.ForeColor = RED_TX
+            f!lblMsg.Caption = "Type why this is on hold before marking it Pending -- for " & _
+                               "example, ""One library book still out: Introduction to " & _
+                               "Computing."" The remark is what the student is told to " & _
+                               "act on."
+            f!txtRemarks.SetFocus
+            Exit Function
+        End If
+    End If
+
+    PTExec "CALL sp_set_office_clearance(" & SqlLit(sno) & ", " & gTermId & ", " & _
+           gOfficeId & ", " & SqlLit(st) & ", " & _
+           IIf(Len(rmk) = 0, "NULL", SqlLit(rmk)) & ", " & gUserId & ")"
+    gMarkSaved = True
+    DoCmd.Close acForm, "frmMarkClearance"
+    Exit Function
+fail:
+    f!lblMsg.ForeColor = RED_TX
+    f!lblMsg.Caption = "Could not save: " & Err.Description
+End Function
+
+Public Function fnMarkCancel()
+    gMarkSaved = False
+    On Error Resume Next
+    DoCmd.Close acForm, "frmMarkClearance"
+    Err.Clear
+End Function
+
+
+' =====================================================================
+' The printable certificate. One report, grouped by clearance_id: the
+' group header is the student info bar, the detail band is one row per
+' office, the group footer is the remarks and the signature block.
+' =====================================================================
+' A report opened against a clearance with no rows renders a blank certificate:
+' empty student bar, empty office table, #Type! where the term and the office
+' tally belong -- and a signature line under all of it. A blank document that
+' looks signed must not be printable, so both buttons ask MySQL whether the
+' clearance is really there before opening anything.
+'
+' The report's own NoData event was the obvious place for this and does not
+' work here: every event in this build is an "=fnX()" expression so that the
+' forms and reports carry no modules of their own, and an expression handler
+' has no Cancel argument to set -- returning False from it left the blank
+' certificate on screen. Checking in the caller is one round trip and is
+' certain, so that is where the check lives.
+Private Function ClearanceLives(ByVal cid As Long) As Boolean
+    Dim rs As DAO.Recordset
+    On Error Resume Next
+    Set rs = PTOpen("SELECT COUNT(*) AS n FROM clearances WHERE clearance_id = " & cid)
+    If Not rs Is Nothing Then
+        ClearanceLives = (Nz(rs!n, 0) > 0)
+        rs.Close
+    End If
+    Err.Clear
+End Function
+
+' Returns why the certificate cannot be opened, or "" when it can. Split out
+' of the two buttons exactly as ReminderBlocked was: a MsgBox is unanswerable
+' when Access is being driven over COM, so the rule has to be checkable on its
+' own.
+' The slip the student carries around: the certificate's page setup, cloned, so
+' it prints on one page. Open to any signed-in office -- it is a summary to hand
+' over, not an instrument, so it is deliberately not gated like the certificate.
+Public Function fnClearanceSlip()
+    Dim f As Form, cid As Long
+    Set f = PgForm("frmClearance")
+    If f Is Nothing Then Exit Function
+    cid = Nz(Sel(f, "clearance_id"), 0)
+    If cid = 0 Then
+        MsgBox "Click a student in the list first.", vbInformation, "Clearance Slip"
+        Exit Function
+    End If
+    DoCmd.OpenReport "rptClearanceSlip", acViewPreview, , "clearance_id = " & cid
+End Function
+
+Public Function CertificateBlocked(ByVal f As Form) As String
+    Dim cid As Long
+    ' Only the Registrar's Office issues the certificate. The rule lives here, in
+    ' the one place both buttons already ask, so hiding them elsewhere is a
+    ' convenience rather than the protection: reaching either function any other
+    ' way still gets this answer.
+    If InStr(1, Nz(gOfficeName, ""), "Registrar") = 0 Then
+        CertificateBlocked = "Only the Registrar's Office can issue a certificate."
+        Exit Function
+    End If
+    cid = Nz(Sel(f, "clearance_id"), 0)
+    If cid = 0 Then
+        CertificateBlocked = "Click a student in the list first."
+    ElseIf Not ClearanceLives(cid) Then
+        CertificateBlocked = "That clearance is no longer in the database. " & _
+                             "Refresh the list and try again."
+    End If
+End Function
+
+' The four printed lists on the Reports page.
+'
+' One function taking a name, because a button's OnClick can carry a literal and
+' nothing else, and because all four do the same thing: open a report in preview.
+'
+' No filter is passed. Each report carries its own -- rptStudentsGraduating has
+' "grad_text = 'Yes'" baked onto it with FilterOnLoad at build time -- so the
+' three student lists cannot be opened unfiltered by mistake from anywhere else,
+' and this stays a lookup rather than a place where the rules live.
+Public Function fnReport(ByVal which As String)
+    On Error GoTo fail
+    Select Case LCase$(Trim$(which))
+        Case "students":       DoCmd.OpenReport "rptStudentsAll", acViewPreview
+        Case "graduating":     DoCmd.OpenReport "rptStudentsGraduating", acViewPreview
+        Case "nongraduating":  DoCmd.OpenReport "rptStudentsNotGraduating", acViewPreview
+        Case "signatories":    DoCmd.OpenReport "rptSignatories", acViewPreview
+    End Select
+    Exit Function
+fail:
+    MsgBox "Could not open that report." & vbCrLf & vbCrLf & Err.Description, _
+           vbExclamation, "Reports"
+End Function
+
+Public Function fnCertificate()
+    Dim f As Form, cid As Long
+    Set f = PgForm("frmClearance")
+    If f Is Nothing Then Exit Function
+    If Len(CertificateBlocked(f)) > 0 Then
+        MsgBox CertificateBlocked(f), vbInformation, "Certificate"
+        Exit Function
+    End If
+    cid = Nz(Sel(f, "clearance_id"), 0)
+    On Error GoTo fail
+    DoCmd.OpenReport "rptClearanceCertificate", acViewPreview, , "clearance_id = " & cid
+    Exit Function
+fail:
+    MsgBox "Could not open the certificate." & vbCrLf & vbCrLf & Err.Description, _
+           vbExclamation, "Certificate"
+End Function
+
+Public Function fnCertificatePdf()
+    Dim f As Form, cid As Long, sno As String, p As String
+    Set f = PgForm("frmClearance")
+    If f Is Nothing Then Exit Function
+    If Len(CertificateBlocked(f)) > 0 Then
+        MsgBox CertificateBlocked(f), vbInformation, "Certificate"
+        Exit Function
+    End If
+    cid = Nz(Sel(f, "clearance_id"), 0)
+    sno = Nz(Sel(f, "student_no"), CStr(cid))
+    p = CurrentProject.Path & "\certificate-" & Replace(Replace(sno, "\", "-"), "/", "-") & ".pdf"
+
+    On Error GoTo fail
+    ' OutputTo cannot take a WHERE clause, so the report is previewed with
+    ' the filter first and written out from the open instance.
+    DoCmd.OpenReport "rptClearanceCertificate", acViewPreview, , "clearance_id = " & cid
+    DoCmd.OutputTo acOutputReport, "rptClearanceCertificate", acFormatPDF, p, False
+    DoCmd.Close acReport, "rptClearanceCertificate"
+    MsgBox "Saved to:" & vbCrLf & vbCrLf & p, vbInformation, "Certificate saved"
+    Exit Function
+fail:
+    On Error Resume Next
+    DoCmd.Close acReport, "rptClearanceCertificate"
+    MsgBox "Could not write the PDF." & vbCrLf & vbCrLf & Err.Description, _
+           vbExclamation, "Not saved"
+End Function
+
+' Used by the build script's verification step: writes one student's
+' certificate straight to PDF, so it can be checked without opening Access.
+Public Function fnExportCertificate(ByVal studentNo As String, ByVal outPath As String)
+    Dim rs As DAO.Recordset, cid As Long
+    ' Return the error rather than letting VBA raise it. An unhandled error in
+    ' a function reached through Application.Run puts a modal "Microsoft Visual
+    ' Basic" dialog on screen, and the build script sits waiting on the COM
+    ' call until someone clicks it -- no use in an unattended rebuild.
+    On Error GoTo fail
+    Set rs = PTOpen("SELECT clearance_id FROM vw_clearance_header WHERE student_no = " & _
+                    SqlLit(studentNo) & " ORDER BY is_current DESC, term_id DESC LIMIT 1")
+    If rs.EOF Then
+        rs.Close
+        fnExportCertificate = "no clearance found for " & studentNo
+        Exit Function
+    End If
+    cid = rs!clearance_id
+    rs.Close
+
+    DoCmd.OpenReport "rptClearanceCertificate", acViewPreview, , "clearance_id = " & cid
+    DoCmd.OutputTo acOutputReport, "rptClearanceCertificate", acFormatPDF, outPath, False
+    DoCmd.Close acReport, "rptClearanceCertificate"
+    fnExportCertificate = "ok"
+    Exit Function
+fail:
+    On Error Resume Next
+    DoCmd.Close acReport, "rptClearanceCertificate"
+    fnExportCertificate = "error " & Err.Number & ": " & Err.Description
+End Function
+
+' Application.Run marshals its arguments badly over COM: called from
+' PowerShell it raises DISP_E_TYPEMISMATCH whether the strings go in plain
+' or wrapped in [ref], because Access wants ByRef Variants and .NET hands
+' it a BSTR. Rather than fight the marshalling, the build script calls this
+' one -- nothing to marshal -- and it reads the student number from the
+' Const at the top, so the value is still written down in only one place.
+Public Function fnExportSampleCertificate()
+    ' The term has to be loaded for the report's query to resolve, and this
+    ' runs before anyone has signed in.
+    If gTermId = 0 Then LoadCurrentTerm
+    fnExportSampleCertificate = fnExportCertificate(SAMPLE_STUDENT_NO, _
+        CurrentProject.Path & "\verify-certificate-" & SAMPLE_STUDENT_NO & ".pdf")
+End Function
+
+
+' =====================================================================
+' Reminders.
+'
+' SMS is really sent -- through the Android phone named by
+' SMS_GATEWAY_URL at the top of this module: a phone with a SIM on the
+' same network as this PC (the same WiFi, or the PC joined to the phone's
+' own hotspot), running any SMS-gateway app that answers an HTTP call.
+' Nothing here needs the internet; the phone needs its carrier, exactly
+' as it would to send a text by hand.
+'
+' E-mail is NOT sent: there is no SMTP account in this build, so the
+' Log e-mail button records the intent and nothing more. Every reminder,
+' sent or not, lands in reminders with an honest note about what
+' happened, and the printable notice stays because a piece of paper
+' handed over at the counter is still what a local school uses.
+' =====================================================================
+
+' =====================================================================
+' The phone SMS gateway.
+'
+' The URL is a template; the two placeholders are substituted per send:
+'
+'   {to}   the student's mobile number, digits only (0917-555-0101
+'          becomes 09175550101), because gateway apps want digits
+'   {msg}  the message, percent-encoded, which is what puts an ampersand
+'          or a peso sign through a query string unharmed
+'
+' SmsSend returns "" when the gateway accepted the message, or a plain
+' sentence saying what went wrong. It never raises: a phone that is off
+' must not abort the button or lose the log row that is already due.
+' =====================================================================
+Private Function SmsOffText() As String
+    ' A function, not a Const: VBA refused to resolve a module-level
+    ' Private Const here -- "Compile error: Variable not defined" at every
+    ' use of it, in the very module that declared it -- and chasing that
+    ' quirk cost more than the function does.
+    SmsOffText = "No SMS gateway is configured."
+End Function
+
+Private Function SmsTemplate() As String
+    If gSmsForceOff Then Exit Function                 ' harness: pretend none
+    If Len(gSmsUrlTest) > 0 Then
+        SmsTemplate = gSmsUrlTest                      ' harness: the stub
+    Else
+        SmsTemplate = SMS_GATEWAY_URL
+    End If
+End Function
+
+Private Function DigitsOnly(ByVal s As String) As String
+    Dim i As Long, c As String, out As String
+    For i = 1 To Len(s)
+        c = Mid$(s, i, 1)
+        If c >= "0" And c <= "9" Then out = out & c
+    Next i
+    DigitsOnly = out
+End Function
+
+' Percent-encode for a query string. UTF-8 bytes are produced by hand
+' rather than through ADODB.Stream: the stream's "utf-8" charset prepends
+' a byte-order mark to whatever it writes, and the BOM rode along in the
+' value -- every number arrived at the gateway as "%EF%BB%BF0917..." and
+' a real phone would have refused the lot. The check in verify-sms.ps1
+' caught it; this is the fix. Unreserved set from RFC 3986 is left alone,
+' everything else becomes %XX of its UTF-8 bytes. Basic Multilingual
+' Plane only, which is every character a Philippine student name or a
+' peso sign needs.
+Private Function PctEncode(ByVal s As String) As String
+    Dim i As Long, cp As Long, out As String
+    Dim b1 As Long, b2 As Long, b3 As Long
+
+    For i = 1 To Len(s)
+        cp = AscW(Mid$(s, i, 1))
+        If cp < 0 Then cp = cp + 65536          ' AscW hands back a signed word
+        Select Case cp
+            Case 65 To 90, 97 To 122, 48 To 57, 45, 46, 95, 126      ' A-Z a-z 0-9 - . _ ~
+                out = out & Chr$(cp)
+            Case 32
+                out = out & "%20"
+            Case 0 To 127
+                out = out & "%" & Right$("0" & Hex$(cp), 2)
+            Case 128 To 2047                    ' 2-byte UTF-8
+                b1 = &HC0 + (cp \ 64)
+                b2 = &H80 + (cp Mod 64)
+                out = out & "%" & Right$("0" & Hex$(b1), 2) & _
+                            "%" & Right$("0" & Hex$(b2), 2)
+            Case Else                           ' 3-byte UTF-8
+                b1 = &HE0 + (cp \ 4096)
+                b2 = &H80 + ((cp \ 64) Mod 64)
+                b3 = &H80 + (cp Mod 64)
+                out = out & "%" & Right$("0" & Hex$(b1), 2) & _
+                            "%" & Right$("0" & Hex$(b2), 2) & _
+                            "%" & Right$("0" & Hex$(b3), 2)
+        End Select
+    Next i
+    PctEncode = out
+End Function
+
+Public Function SmsSend(ByVal toNo As String, ByVal message As String) As String
+    Dim url As String, http As Object
+
+    If Len(SmsTemplate()) = 0 Then
+        SmsSend = SmsOffText()
+        Exit Function
+    End If
+    If InStr(1, SmsTemplate(), "{to}", vbTextCompare) = 0 Or _
+       InStr(1, SmsTemplate(), "{msg}", vbTextCompare) = 0 Then
+        SmsSend = "SMS_GATEWAY_URL needs {to} and {msg} in it."
+        Exit Function
+    End If
+
+    url = Replace(SmsTemplate(), "{to}", PctEncode(DigitsOnly(toNo)), , , vbTextCompare)
+    ' A runaway body is several texts and a gateway app that truncates mid
+    ' URL is worse than one that refuses. The composed reminder is about
+    ' one text; this is the seat belt, not the plan.
+    url = Replace(url, "{msg}", PctEncode(Left$(message, 320)), , , vbTextCompare)
+
+    On Error GoTo bad
+    Set http = CreateObject("WinHttp.WinHttpRequest.5.1")
+    http.SetTimeouts 5000, 5000, 10000, 15000
+    http.Open "GET", url, False
+    http.Send
+    If http.Status >= 200 And http.Status < 300 Then
+        SmsSend = ""
+    Else
+        SmsSend = "The gateway answered HTTP " & http.Status & "."
+    End If
+    Exit Function
+bad:
+    SmsSend = "Could not reach the phone gateway (" & Err.Description & ")."
+End Function
+
+
+' Every one of these notices says the clearance is on hold at THIS office, so
+' this office having already signed makes the notice untrue: it was happily
+' printing "on hold at the Dean's Office" for a student whose only hold was at
+' the Bursar's, and the student would have queued at the wrong desk.
+'
+' Split out of fnSendReminder so the rule can be checked without a modal in
+' the way -- a MsgBox is unanswerable when Access is being driven over COM.
+' Returns the refusal to show, or "" when the reminder is legitimate.
+Public Function ReminderBlocked(ByVal f As Form) As String
+    On Error Resume Next
+    If Nz(Sel(f, "office_status_code"), "") = "CLEARED" Then
+        ReminderBlocked = gOfficeName & " has already cleared this student, so " & _
+            "there is nothing to remind them about here." & vbCrLf & vbCrLf & _
+            "A reminder names the office that is holding the clearance up. If " & _
+            "another office is still pending, that office sends its own."
+    End If
+    Err.Clear
+End Function
+
+' The data half of a reminder: compose (SMS only), send (SMS only), log.
+' Returns the sentence the button shows. Split from fnSendReminder so the
+' verification harness can exercise it with no MsgBox in the way.
+'
+' The SMS text is composed here rather than reusing the notice body: a
+' notice is a page, an SMS is about a hundred and sixty characters, and
+' the templates run long. Same facts, text-shaped.
+Public Function ReminderCore(ByVal channelCode As String, ByVal sid As Long, _
+                             ByVal recip As String, ByVal tmpl As String) As String
+    Dim rs As DAO.Recordset
+    Dim msg As String, notes As String, gerr As String
+    On Error GoTo fail
+
+    If channelCode = "SMS" Then
+        Set rs = PTOpen("SELECT vs.full_name, vs.student_no, cd.remarks AS office_remarks " & _
+                        "FROM vw_students vs " & _
+                        "LEFT JOIN clearances c ON c.student_id = vs.student_id " & _
+                        "AND c.term_id = " & gTermId & " " & _
+                        "LEFT JOIN clearance_signoffs cd ON cd.clearance_id = c.clearance_id " & _
+                        "AND cd.office_id = " & gOfficeId & " " & _
+                        "WHERE vs.student_id = " & sid)
+        If rs.EOF Then
+            msg = "STUDENT CLEARANCE: clearance is on hold at the " & gOfficeName & "."
+        Else
+            msg = "STUDENT CLEARANCE: " & Nz(rs!full_name, "Student") & _
+                  " (" & Nz(rs!student_no, "") & ") - clearance is on hold at the " & _
+                  gOfficeName & ". " & _
+                  IIf(Len(Nz(rs!office_remarks, "")) > 0, Nz(rs!office_remarks, ""), _
+                      "Please visit the office to settle it.")
+        End If
+        rs.Close
+
+        gerr = SmsSend(recip, msg)
+    End If
+
+    ' The note is the receipt. It says what really happened, whichever way
+    ' it went, so the log never claims more than the system did.
+    If channelCode = "SMS" Then
+        If Len(gerr) = 0 Then
+            notes = "Sent via the phone gateway."
+        ElseIf gerr = SmsOffText() Then
+            notes = "Recorded only - no SMS gateway is configured."
+        Else
+            notes = "Gateway failed: " & gerr
+        End If
+    ElseIf channelCode = "EMAIL" Then
+        notes = "Recorded only - e-mail is not wired up in this build."
+    Else
+        notes = "Recorded only - printable notice."
+    End If
+
+    PTExec "INSERT INTO reminders (student_id, office_id, template_id, " & _
+           "channel_id, recipient, sent_by_user_id, notes) " & _
+           "SELECT " & sid & ", " & gOfficeId & ", t.template_id, c.channel_id, " & _
+           SqlLit(recip) & ", " & gUserId & ", " & SqlLit(notes) & " " & _
+           "FROM reminder_templates t JOIN reminder_channels c ON c.code = " & _
+           SqlLit(channelCode) & " WHERE t.code = " & SqlLit(tmpl)
+
+    Select Case channelCode
+        Case "SMS"
+            If Len(gerr) = 0 Then
+                ReminderCore = "Sent to " & recip & " through the phone gateway."
+            ElseIf gerr = SmsOffText() Then
+                ReminderCore = "No gateway is configured, so nothing was sent. " & _
+                               "The reminder is in the log and the notice is printable " & _
+                               "-- see docs\ACCESS_SETUP.md to point it at your phone."
+            Else
+                ReminderCore = "The gateway could not send it. " & gerr & _
+                               " The reminder is in the log and the notice is printable."
+            End If
+        Case "EMAIL"
+            ReminderCore = "Logged. E-mail is not wired up in this build, so print " & _
+                           "the notice or hand it over."
+        Case Else
+            ReminderCore = "Logged, and the printable notice is on screen."
+    End Select
+    Exit Function
+fail:
+    ReminderCore = "Could not record the reminder: " & Err.Description
+End Function
+
+Public Function fnSendReminder(ByVal channelCode As String)
+    Dim f As Form, sid As Long, recip As String, tmpl As String, result As String
+    Set f = PgForm("frmClearance")
+    If f Is Nothing Then Exit Function
+    On Error GoTo fail
+
+    sid = Nz(Sel(f, "student_id"), 0)
+    If sid = 0 Then
+        MsgBox "Click a student in the list first.", vbInformation, "Nothing selected"
+        Exit Function
+    End If
+
+    If Len(ReminderBlocked(f)) > 0 Then
+        MsgBox ReminderBlocked(f), vbInformation, "Already cleared"
+        Exit Function
+    End If
+
+    Select Case channelCode
+        Case "EMAIL": recip = Nz(f!email.Value, "")
+        Case "SMS":   recip = Nz(f!mobile_no.Value, "")
+        Case Else:    recip = ""
+    End Select
+    If channelCode <> "PRINT" And Len(recip) = 0 Then
+        MsgBox "No " & IIf(channelCode = "EMAIL", "e-mail address", "mobile number") & _
+               " on file for this student. Print the notice instead.", _
+               vbInformation, "Nothing to address it to"
+        Exit Function
+    End If
+
+    Select Case gOfficeCode
+        Case "BUR": tmpl = "BALANCE"
+        Case "LIB": tmpl = "UNRETURNED"
+        Case Else:  tmpl = "REQUIREMENTS"
+    End Select
+
+    result = ReminderCore(channelCode, sid, recip, tmpl)
+
+    BuildNoticeQuery sid, tmpl
+    DoCmd.OpenReport "rptReminderNotice", acViewPreview
+
+    MsgBox result & vbCrLf & vbCrLf & "The printable notice is on screen.", _
+           vbInformation, "Reminder"
+    Exit Function
+fail:
+    MsgBox "Could not record the reminder." & vbCrLf & vbCrLf & Err.Description, _
+           vbExclamation, "Not recorded"
+End Function
+
+' Renders one notice by letting MySQL substitute the {{placeholders}} in
+' reminder_templates.body -- the same template the row above points at.
+'
+' A remark is typed by a person, so it may or may not end in a full stop, and
+' the template already puts one after {{amount}}. Without the TRIM the notice
+' went out reading "outstanding balance of 1,500.00 for miscellaneous fees..".
+' Trailing stop off the remark, one back on from the template.
+Public Sub BuildNoticeQuery(ByVal studentId As Long, ByVal tmplCode As String)
+    CurrentDb.QueryDefs("ReminderNoticeData").sql = _
+        "SELECT vs.full_name, vs.student_no, vs.year_label, vs.course_name, " & _
+        "d.name AS office_name, CONCAT(tm.school_year, ' / ', sem.name) AS term_label, " & _
+        "t.subject, COALESCE(cd.remarks, '') AS office_remarks, " & _
+        SqlLit(gUserName) & " AS issued_by, " & _
+        "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(t.body, " & _
+        "'{{student_name}}', vs.full_name), " & _
+        "'{{student_no}}', vs.student_no), " & _
+        "'{{office}}', d.name), " & _
+        "'{{term}}', CONCAT(tm.school_year, ' / ', sem.name)), " & _
+        "'{{amount}}', TRIM(TRAILING '.' FROM COALESCE(cd.remarks, 'see below'))), " & _
+        "'{{details}}', TRIM(TRAILING '.' FROM COALESCE(cd.remarks, 'see below'))) AS body " & _
+        "FROM vw_students vs " & _
+        "JOIN offices d         ON d.office_id = " & gOfficeId & " " & _
+        "JOIN terms tm              ON tm.term_id = " & gTermId & " " & _
+        "JOIN semesters sem         ON sem.semester_id = tm.semester_id " & _
+        "JOIN reminder_templates t  ON t.code = " & SqlLit(tmplCode) & " " & _
+        "LEFT JOIN clearances cl    ON cl.student_id = vs.student_id " & _
+        "AND cl.term_id = " & gTermId & " " & _
+        "LEFT JOIN clearance_signoffs cd ON cd.clearance_id = cl.clearance_id " & _
+        "AND cd.office_id = " & gOfficeId & " " & _
+        "WHERE vs.student_id = " & studentId
+End Sub
+
+
+' =====================================================================
+' Activity Logs. Newest first, filtered by MySQL, capped so the page
+' cannot be made slow by a term's worth of history.
+' =====================================================================
+Private Sub LogsInit(ByVal f As Form)
+    On Error Resume Next
+    f!cboAction.Value = Null
+    Err.Clear
+    LogsLoad f, ""
+End Sub
+
+Private Sub LogsLoad(ByVal f As Form, ByVal actionCode As String)
+    Dim n As Long
+    On Error GoTo fail
+    ' The statement itself, filter included -- the same approach as the
+    ' clearance grid's search, and for the same reason: nothing is cached
+    ' between calls, so the filter cannot go stale.
+    f.RecordSource = LogsSql(actionCode)
+    n = RowCount(f)
+    If n = 0 Then
+        f!lblLogCount.Caption = IIf(Len(actionCode) > 0, _
+            "No entries with that action.", "Nothing has been logged yet.")
+    ElseIf n >= LOG_LIMIT Then
+        f!lblLogCount.Caption = "Showing the " & LOG_LIMIT & " most recent entries." & _
+            IIf(Len(actionCode) > 0, "  Filtered to " & actionCode & ".", "")
+    Else
+        f!lblLogCount.Caption = n & IIf(n = 1, " entry", " entries") & _
+            IIf(Len(actionCode) > 0, ", filtered to " & actionCode & ".", ", newest first.")
+    End If
+    Exit Sub
+fail:
+    On Error Resume Next
+    f!lblLogCount.Caption = "Could not read the log: " & Err.Description
+End Sub
+
+Public Function fnLogsFilter()
+    Dim f As Form
+    Set f = PgForm("frmLogs")
+    If f Is Nothing Then Exit Function
+    LogsLoad f, Nz(f!cboAction.Value, "")
+End Function
+
+Public Function fnLogsShowAll()
+    Dim f As Form
+    Set f = PgForm("frmLogs")
+    If f Is Nothing Then Exit Function
+    On Error Resume Next
+    f!cboAction.Value = Null
+    Err.Clear
+    LogsLoad f, ""
+End Function
+
+Public Function fnLogsRefresh()
+    Dim f As Form
+    Set f = PgForm("frmLogs")
+    If f Is Nothing Then Exit Function
+    LogsLoad f, Nz(f!cboAction.Value, "")
+End Function
